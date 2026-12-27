@@ -53,7 +53,7 @@
 
 前往本仓库的 **Releases** 页面下载最新版本 `Air724UG-Flasher-v<版本>.exe`（下载后可重命名为 `Air724UG一键刷机.exe` 使用，程序功能不受文件名影响）。
 
-也可以使用 GitHub Actions 自动构建：推送 `v*` 标签（如 `v1.3.19`）会触发 `.github/workflows/release.yml` 编译并创建 Release。
+仓库附带 GitHub Actions 自动构建模板 `ci/release.yml`：将其复制为 `.github/workflows/release.yml`（在 GitHub 网页端新建同名文件即可），之后推送 `v*` 标签（如 `v1.3.20`）就会自动编译并创建 Release。
 
 ---
 
@@ -142,7 +142,7 @@ cargo build --release
 ├── Cargo.toml / Cargo.lock
 ├── CHANGELOG.md
 ├── LICENSE
-└── .github/workflows/release.yml
+└── ci/release.yml          # GitHub Actions 发布工作流模板（复制到 .github/workflows/ 后启用）
 ```
 
 ---

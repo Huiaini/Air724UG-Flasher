@@ -1,0 +1,77 @@
+# 使用方式：把本文件复制为 .github/workflows/release.yml（在 GitHub 网页端新建同名文件亦可），
+# 之后推送 v* 标签（或手动触发 workflow_dispatch）即可自动构建并创建 Release。
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Guard - no firmware tracked
+        shell: pwsh
+        run: |
+          $bad = git ls-files | Where-Object { $_ -match '\.(pac|bin)$' -or $_ -match '(^|/)(fw|firmware)/' }
+          if ($bad) {
+            Write-Error "Firmware files must not be tracked: $($bad -join ', ')"
+            exit 1
+          }
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup windres (icon and version resource)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: binutils-mingw-w64-x86_64
+
+      - name: Add windres to PATH
+        shell: pwsh
+        run: |
+          $p = "C:\msys64\mingw64\bin"
+          if (Test-Path "$p\windres.exe") { Add-Content -Path $env:GITHUB_PATH -Value $p }
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Prepare release asset
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $asset = "dist/Air724UG-Flasher-v$ver.exe"
+          Copy-Item target/release/air724ug-flasher.exe $asset
+          $hash = (Get-FileHash $asset -Algorithm SHA256).Hash.ToLower()
+          "$hash  Air724UG-Flasher-v$ver.exe" | Out-File -Encoding ascii dist/SHA256SUMS.txt
+          "ASSET=$asset" | Out-File -Append -Encoding ascii $env:GITHUB_ENV
+          "VER=$ver" | Out-File -Append -Encoding ascii $env:GITHUB_ENV
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Air724UG-Flasher-v${{ env.VER }}
+          path: |
+            ${{ env.ASSET }}
+            dist/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Air724UG 一键刷机 v${{ env.VER }}
+          generate_release_notes: true
+          files: |
+            ${{ env.ASSET }}
+            dist/SHA256SUMS.txt
