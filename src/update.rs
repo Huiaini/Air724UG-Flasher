@@ -1,0 +1,1110 @@
+//! 版本更新通道 + 安装到任意磁盘 + 运行模式判断。
+//!
+//! - 更新清单（manifest.json）格式：
+//!   ```json
+//!   {
+//!     "stable": { "version": "1.3.1", "url": "Air724UG-1.3.1.exe", "sha256": "…", "notes": "更新说明" },
+//!     "beta":   { "version": "1.4.0-beta.1", "url": "https://…/Air724UG-1.4.0-beta.1.exe", "sha256": "…", "notes": "…" }
+//!   }
+//!   ```
+//!   也兼容单通道扁平写法（顶层直接写 version / url / sha256 / notes）。
+//!   更新源支持 http(s):// 地址、本地 manifest.json 路径，留空时自动查找
+//!   `程序目录\update\manifest.json` 与 `D:\Air724UG\update\manifest.json`。
+//! - 更新替换：下载并校验后，以 `--apply-update` 启动新版本自身作为替换器，
+//!   等待旧进程退出 → 改名替换主程序 → 重新启动；不依赖 cmd 脚本，路径含中文/空格均安全。
+use crate::meta::{APP_VERSION, EXE_NAME};
+use sha2::{Digest, Sha256};
+use std::cell::Cell;
+use std::ffi::c_void;
+use std::fs;
+use std::io::{Read, Seek, Write};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+// ------------------------------------------------------------------ 运行模式 / 安装
+
+pub fn current_exe() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from(EXE_NAME))
+}
+
+fn norm(p: &Path) -> String {
+    p.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+/// 安装标记文件名（位于安装目录内），用于识别安装版。
+pub const INSTALL_MARKER: &str = ".installed";
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetLogicalDrives() -> u32;
+    fn GetDriveTypeW(lpRootPathName: *const u16) -> u32;
+    fn GetDiskFreeSpaceExW(
+        lpDirectoryName: *const u16,
+        lpFreeBytesAvailableToCaller: *mut u64,
+        lpTotalNumberOfBytes: *mut u64,
+        lpTotalNumberOfFreeBytes: *mut u64,
+    ) -> i32;
+    fn GetVolumeInformationW(
+        lpRootPathName: *const u16,
+        lpVolumeNameBuffer: *mut u16,
+        nVolumeNameSize: u32,
+        lpVolumeSerialNumber: *mut u32,
+        lpMaximumComponentLength: *mut u32,
+        lpFileSystemFlags: *mut u32,
+        lpFileSystemNameBuffer: *mut u16,
+        nFileSystemNameSize: u32,
+    ) -> i32;
+}
+
+/// 本地固定磁盘信息（用于安装时让用户选择安装到哪个磁盘）。
+#[derive(Clone, Debug)]
+pub struct DriveInfo {
+    /// 盘符根路径，例如 "D://"
+    pub root: String,
+    /// 盘符字母，例如 'D'
+    pub letter: char,
+    /// 卷标（可能为空）
+    pub label: String,
+    pub total: u64,
+    pub free: u64,
+    /// 是否可在该磁盘根目录创建安装目录（系统盘无管理员权限时可能不可写）
+    pub writable: bool,
+}
+
+/// 枚举本机固定磁盘；`check_write` 为 true 时探测根目录是否可创建目录。
+pub fn fixed_drives(check_write: bool) -> Vec<DriveInfo> {
+    let mut out = Vec::new();
+    let mask = unsafe { GetLogicalDrives() };
+    for i in 0..26u32 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let letter = (b'A' + i as u8) as char;
+        let root = format!("{}:\\", letter);
+        let wroot = wide(&root);
+        let dtype = unsafe { GetDriveTypeW(wroot.as_ptr()) };
+        if dtype != 3 {
+            continue; // DRIVE_FIXED
+        }
+        let mut free_avail: u64 = 0;
+        let mut total: u64 = 0;
+        let mut free_total: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(wroot.as_ptr(), &mut free_avail, &mut total, &mut free_total)
+        } != 0;
+        let mut label_buf = [0u16; 64];
+        let mut fs_buf = [0u16; 32];
+        let mut serial = 0u32;
+        let mut max_comp = 0u32;
+        let mut flags = 0u32;
+        let has_vol = unsafe {
+            GetVolumeInformationW(
+                wroot.as_ptr(),
+                label_buf.as_mut_ptr(),
+                64,
+                &mut serial,
+                &mut max_comp,
+                &mut flags,
+                fs_buf.as_mut_ptr(),
+                32,
+            )
+        } != 0;
+        let label = if has_vol {
+            let n = label_buf.iter().position(|&c| c == 0).unwrap_or(label_buf.len());
+            String::from_utf16_lossy(&label_buf[..n])
+        } else {
+            String::new()
+        };
+        let writable = if check_write {
+            let probe = format!("{}Air724UG_probe_{}", root, std::process::id());
+            match fs::create_dir(&probe) {
+                Ok(_) => {
+                    let _ = fs::remove_dir(&probe);
+                    true
+                }
+                Err(_) => {
+                    let dir = PathBuf::from(&root).join("Air724UG");
+                    if dir.is_dir() {
+                        let t = dir.join(".wtest");
+                        if fs::write(&t, b"ok").is_ok() {
+                            let _ = fs::remove_file(&t);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+            }
+        } else {
+            true
+        };
+        out.push(DriveInfo {
+            root,
+            letter,
+            label,
+            total: if ok { total } else { 0 },
+            free: if ok { free_avail } else { 0 },
+            writable,
+        });
+    }
+    out
+}
+
+/// 默认安装磁盘根路径：优先第一个非系统盘（如 D:/），否则第一个固定盘，再否则 D:/。
+pub fn default_install_drive() -> String {
+    let drives = fixed_drives(false);
+    let pick = drives
+        .iter()
+        .find(|d| !d.letter.eq_ignore_ascii_case(&'C'))
+        .or_else(|| drives.first());
+    pick.map(|d| d.root.clone()).unwrap_or_else(|| "D://".to_string())
+}
+
+/// 默认安装目录（未安装时的建议值，如 D:/Air724UG）。
+pub fn default_install_dir() -> PathBuf {
+    PathBuf::from(default_install_drive()).join("Air724UG")
+}
+
+/// 是否以「已安装」模式运行：exe 位于任意磁盘的 X:/Air724UG 目录，或同目录存在安装标记文件。
+pub fn is_installed() -> bool {
+    let cur = current_exe();
+    let Some(dir) = cur.parent() else {
+        return false;
+    };
+    if dir.join(INSTALL_MARKER).is_file() {
+        return true;
+    }
+    let name_ok = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().eq_ignore_ascii_case("Air724UG"))
+        .unwrap_or(false);
+    let at_drive_root = dir.parent().map(|p| p.parent().is_none()).unwrap_or(false);
+    name_ok && at_drive_root
+}
+
+/// 当前安装目录：安装版 = 主程序所在目录；未安装时返回默认安装目录（仅用于查找更新清单等）。
+pub fn install_dir() -> PathBuf {
+    if is_installed() {
+        if let Some(d) = current_exe().parent() {
+            return d.to_path_buf();
+        }
+    }
+    default_install_dir()
+}
+
+pub fn installed_exe() -> PathBuf {
+    install_dir().join(EXE_NAME)
+}
+
+/// 安装到指定目录（一般为 X:/Air724UG），并创建桌面快捷方式。
+/// 已在目标目录运行时只刷新标记与快捷方式。
+pub fn install_to(dir: &Path) -> Result<PathBuf, String> {
+    if dir.as_os_str().is_empty() {
+        return Err("安装目录不能为空".to_string());
+    }
+    if !dir.exists() {
+        fs::create_dir_all(dir).map_err(|e| {
+            format!(
+                "无法创建安装目录 {}：{}（请确认该磁盘可写；安装到系统盘根目录可能需要以管理员身份运行）",
+                dir.display(),
+                e
+            )
+        })?;
+    }
+    let cur = current_exe();
+    let dst = dir.join(EXE_NAME);
+    if norm(&cur) != norm(&dst) {
+        let tmp = dir.join("Air724UG.installing.tmp");
+        let _ = fs::remove_file(&tmp);
+        fs::copy(&cur, &tmp)
+            .map_err(|e| format!("复制主程序失败：{}（请确认该磁盘可写）", e))?;
+        let _ = fs::remove_file(&dst);
+        if let Err(e) = fs::rename(&tmp, &dst) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "写入主程序失败：{}（若旧版本正在运行，请先关闭后重试）",
+                e
+            ));
+        }
+    }
+    // 安装标记：后续以此识别安装版并固定数据目录
+    let _ = fs::write(
+        dir.join(INSTALL_MARKER),
+        format!("installed {}\r\n", APP_VERSION),
+    );
+    // 固件目录：只建空目录 + 放置说明，固件本身不随安装写入
+    let fw = dir.join("firmware");
+    let _ = fs::create_dir_all(&fw);
+    crate::firmware::ensure_readme(&fw);
+    create_desktop_shortcut(&dst)?;
+    Ok(dst)
+}
+
+fn ps_quote(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+/// 指定进程是否仍在运行（用于卸载助手等待旧实例退出）。
+pub fn pid_alive(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> *mut c_void;
+        fn GetExitCodeProcess(hProcess: *mut c_void, lpExitCode: *mut u32) -> i32;
+        fn CloseHandle(hObject: *mut c_void) -> i32;
+    }
+    unsafe {
+        let h = OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if h.is_null() {
+            return false;
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(h, &mut code) != 0;
+        CloseHandle(h);
+        ok && code == 259 // STILL_ACTIVE
+    }
+}
+
+/// 删除指向本安装目录的桌面快捷方式（仅当 .lnk 内容里包含本安装目录路径时才删，避免误删其他位置的快捷方式）。
+fn remove_shortcut_for(dir: &Path) {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetFolderPathW(hwnd: isize, csidl: i32, token: isize, flags: u32, path: *mut u16) -> i32;
+    }
+    fn folder(csidl: i32) -> Option<PathBuf> {
+        let mut buf = [0u16; 260];
+        let hr = unsafe { SHGetFolderPathW(0, csidl, 0, 0, buf.as_mut_ptr()) };
+        if hr != 0 {
+            return None;
+        }
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        if n == 0 {
+            return None;
+        }
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..n])))
+    }
+    let norm = dir.to_string_lossy().replace('/', "\\");
+    let norm = norm.trim_end_matches('\\');
+    if norm.is_empty() {
+        return;
+    }
+    let needle16: Vec<u8> = norm.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    let ascii_only = norm.is_ascii();
+    let needle8 = norm.as_bytes();
+    let lnk_name = format!("{}.lnk", crate::meta::APP_TITLE);
+    // 当前用户桌面（CSIDL_DESKTOPDIRECTORY）+ 公共桌面（CSIDL_COMMON_DESKTOPDIRECTORY）
+    for csidl in [0x0010i32, 0x0019i32] {
+        let Some(d) = folder(csidl) else { continue };
+        let lnk = d.join(&lnk_name);
+        let Ok(data) = fs::read(&lnk) else { continue };
+        let hit16 = !needle16.is_empty()
+            && data.windows(needle16.len()).any(|w| w == needle16.as_slice());
+        let hit8 = ascii_only
+            && !needle8.is_empty()
+            && data.windows(needle8.len()).any(|w| w == needle8);
+        if hit16 || hit8 {
+            let _ = fs::remove_file(&lnk);
+        }
+    }
+}
+
+/// 卸载清理：删除桌面快捷方式（指向本目录的）与整个安装目录
+/// （主程序、.installed、settings.json、logs、update、firmware 里的固件等全部删除，不做保留）。
+pub fn uninstall_cleanup(dir: &Path) -> Result<(), String> {
+    remove_shortcut_for(dir);
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let _ = fs::remove_dir_all(dir);
+    if !dir.exists() {
+        return Ok(());
+    }
+    // 个别文件刚释放句柄时再重试一次
+    std::thread::sleep(Duration::from_millis(250));
+    let _ = fs::remove_dir_all(dir);
+    if !dir.exists() {
+        return Ok(());
+    }
+    let mut leftover: Vec<String> = Vec::new();
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten() {
+            leftover.push(e.file_name().to_string_lossy().into_owned());
+        }
+    }
+    if leftover.is_empty() {
+        let _ = fs::remove_dir(dir);
+        if !dir.exists() {
+            return Ok(());
+        }
+        return Err(format!("无法删除安装目录 {}", dir.display()));
+    }
+    Err(format!(
+        "以下内容未能删除（可能仍被其他程序占用）：{}（位于 {}）",
+        leftover.join("、"),
+        dir.display()
+    ))
+}
+
+/// 通过 WScript.Shell 创建桌面快捷方式（PowerShell 调用，UTF-16 传参，支持中文路径）。
+/// 结果路径由 PowerShell 写入临时 UTF-8 文件回传（控制台管道编码为 OEM/GBK，直接读 stdout 会乱码）。
+pub fn create_desktop_shortcut(target: &Path) -> Result<PathBuf, String> {
+    let target_s = target.to_string_lossy().into_owned();
+    let work_s = target
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let desc = format!(
+        "{} v{} - 作者 {}",
+        crate::meta::APP_TITLE,
+        APP_VERSION,
+        crate::meta::APP_AUTHOR
+    );
+    let lnk_name = format!("{}.lnk", crate::meta::APP_TITLE);
+    let out_file = std::env::temp_dir().join(format!("air724ug_lnk_{}.txt", std::process::id()));
+    let _ = fs::remove_file(&out_file);
+    let script = format!(
+        "$ErrorActionPreference='Stop'; $ws=New-Object -ComObject WScript.Shell; $desk=[Environment]::GetFolderPath('Desktop'); $lnk=Join-Path $desk '{lnk}'; $s=$ws.CreateShortcut($lnk); $s.TargetPath='{t}'; $s.WorkingDirectory='{w}'; $s.IconLocation='{t},0'; $s.Description='{d}'; $s.Save(); if(-not (Test-Path -LiteralPath $lnk)){{ throw '快捷方式文件未生成' }}; [IO.File]::WriteAllText('{o}', $lnk, (New-Object Text.UTF8Encoding($false)))",
+        lnk = ps_quote(&lnk_name),
+        t = ps_quote(&target_s),
+        w = ps_quote(&work_s),
+        d = ps_quote(&desc),
+        o = ps_quote(&out_file.to_string_lossy()),
+    );
+    let mut out = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("无法调用 PowerShell 创建快捷方式：{}", e))?;
+    if !out.status.success() {
+        // 个别环境下首次调用可能瞬时失败（如资源管理器/杀软占用桌面目录），稍后重试一次
+        std::thread::sleep(Duration::from_millis(400));
+        let _ = fs::remove_file(&out_file);
+        if let Ok(o2) = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            out = o2;
+        }
+    }
+    let lnk_path = fs::read_to_string(&out_file)
+        .map(|s| s.trim().trim_start_matches('\u{feff}').to_string())
+        .unwrap_or_default();
+    let _ = fs::remove_file(&out_file);
+    if !out.status.success() {
+        let err = encoding_rs::GBK.decode(&out.stderr);
+        let so = encoding_rs::GBK.decode(&out.stdout);
+        let mut detail = err.0.trim().to_string();
+        if detail.is_empty() {
+            detail = so.0.trim().to_string();
+        }
+        if detail.is_empty() {
+            detail = format!("PowerShell 退出码 {}", out.status.code().unwrap_or(-1));
+        }
+        return Err(format!("创建桌面快捷方式失败：{}", detail));
+    }
+    let p = PathBuf::from(&lnk_path);
+    if lnk_path.is_empty() || !p.is_file() {
+        return Err("创建桌面快捷方式失败：未生成 .lnk 文件".to_string());
+    }
+    Ok(p)
+}
+
+// ------------------------------------------------------------------ 版本比较
+
+fn ver_key(v: &str) -> (Vec<u64>, Vec<String>) {
+    let v = v.trim().trim_start_matches(['v', 'V']);
+    let (core, pre) = match v.split_once('-') {
+        Some((a, b)) => (a, Some(b)),
+        None => (v, None),
+    };
+    let nums = core
+        .split('.')
+        .map(|s| {
+            s.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse::<u64>()
+                .unwrap_or(0)
+        })
+        .collect();
+    let pre = pre
+        .map(|p| p.split('.').map(|s| s.to_string()).collect())
+        .unwrap_or_default();
+    (nums, pre)
+}
+
+fn cmp_pre(a: &str, b: &str) -> std::cmp::Ordering {
+    match (a.parse::<u64>(), b.parse::<u64>()) {
+        (Ok(x), Ok(y)) => x.cmp(&y),
+        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+        (Err(_), Err(_)) => a.cmp(b),
+    }
+}
+
+/// 语义化版本比较：`new_v` 是否比 `cur_v` 新（支持 1.4.0 / 1.4.0-beta.1）。
+pub fn is_newer(new_v: &str, cur_v: &str) -> bool {
+    let (a, ap) = ver_key(new_v);
+    let (b, bp) = ver_key(cur_v);
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let x = *a.get(i).unwrap_or(&0);
+        let y = *b.get(i).unwrap_or(&0);
+        if x != y {
+            return x > y;
+        }
+    }
+    if ap.is_empty() && bp.is_empty() {
+        return false;
+    }
+    if ap.is_empty() {
+        return true; // 正式版高于同号预发布版
+    }
+    if bp.is_empty() {
+        return false;
+    }
+    for i in 0..ap.len().max(bp.len()) {
+        match (ap.get(i), bp.get(i)) {
+            (Some(x), Some(y)) => {
+                let o = cmp_pre(x, y);
+                if o != std::cmp::Ordering::Equal {
+                    return o == std::cmp::Ordering::Greater;
+                }
+            }
+            (Some(_), None) => return true,
+            (None, Some(_)) => return false,
+            (None, None) => break,
+        }
+    }
+    false
+}
+
+// ------------------------------------------------------------------ 更新清单
+
+#[derive(Clone, Debug)]
+pub struct UpdateInfo {
+    pub version: String,
+    pub url: String,
+    pub sha256: String,
+    pub notes: String,
+}
+
+pub fn channel_label(ch: &str) -> &'static str {
+    if ch == "beta" {
+        "测试版"
+    } else {
+        "稳定版"
+    }
+}
+
+/// 解析更新源：用户填写优先；留空时自动查找 程序目录\update\manifest.json、D:\Air724UG\update\manifest.json。
+pub fn resolve_source(user_source: &str) -> String {
+    let s = user_source.trim();
+    if !s.is_empty() {
+        return s.to_string();
+    }
+    let mut cands = vec![crate::settings::app_dir().join("update").join("manifest.json")];
+    if let Some(p) = current_exe().parent() {
+        cands.push(p.join("update").join("manifest.json"));
+    }
+    cands.push(install_dir().join("update").join("manifest.json"));
+    for c in cands {
+        if c.is_file() {
+            return c.to_string_lossy().into_owned();
+        }
+    }
+    String::new()
+}
+
+fn local_path_of(src: &str) -> Option<PathBuf> {
+    let s = src.trim();
+    if s.starts_with("http://") || s.starts_with("https://") {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("file:///") {
+        return Some(PathBuf::from(rest.replace('/', "\\")));
+    }
+    if let Some(rest) = s.strip_prefix("file://") {
+        return Some(PathBuf::from(rest));
+    }
+    Some(PathBuf::from(s))
+}
+
+fn join_url(base: &str, rel: &str) -> String {
+    let rel = rel.trim_start_matches("./");
+    let scheme_end = base.find("://").map(|i| i + 3).unwrap_or(0);
+    if rel.starts_with('/') {
+        if let Some(i) = base[scheme_end..].find('/').map(|j| scheme_end + j) {
+            return format!("{}{}", &base[..i], rel);
+        }
+        return format!("{}{}", base.trim_end_matches('/'), rel);
+    }
+    match base.rfind('/') {
+        Some(i) if i >= scheme_end => format!("{}/{}", &base[..i], rel),
+        _ => format!("{}/{}", base.trim_end_matches('/'), rel),
+    }
+}
+
+fn resolve_entry_url(manifest_src: &str, raw: &str, version: &str) -> String {
+    let raw = raw.trim();
+    let is_http = manifest_src.starts_with("http://") || manifest_src.starts_with("https://");
+    if raw.is_empty() {
+        if is_http {
+            return join_url(manifest_src, &format!("Air724UG-{}.exe", version));
+        }
+        let dir = Path::new(manifest_src)
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default();
+        return dir.join(EXE_NAME).to_string_lossy().into_owned();
+    }
+    if raw.starts_with("http://")
+        || raw.starts_with("https://")
+        || raw.starts_with("file://")
+        || raw.starts_with("\\\\")
+        || raw.as_bytes().get(1) == Some(&b':')
+    {
+        return raw.to_string();
+    }
+    if is_http {
+        join_url(manifest_src, raw)
+    } else {
+        let dir = Path::new(manifest_src)
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default();
+        dir.join(raw).to_string_lossy().into_owned()
+    }
+}
+
+fn parse_manifest(bytes: &[u8], channel: &str, manifest_src: &str) -> Result<Option<UpdateInfo>, String> {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.trim_start_matches('\u{feff}');
+    let root: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("更新清单不是有效的 JSON：{}", e))?;
+    let entry = match root.get(channel) {
+        Some(e) if e.is_object() => e.clone(),
+        _ => {
+            if root.get("version").is_some() {
+                root.clone()
+            } else {
+                return Err(format!(
+                    "更新清单中没有「{}」通道（{}）",
+                    channel_label(channel),
+                    channel
+                ));
+            }
+        }
+    };
+    let version = entry
+        .get("version")
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().trim_start_matches(['v', 'V']).to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "更新清单缺少 version 字段".to_string())?;
+    let notes = entry
+        .get("notes")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    if !is_newer(&version, APP_VERSION) {
+        return Ok(None);
+    }
+    let raw_url = entry
+        .get("url")
+        .and_then(|x| x.as_str())
+        .or_else(|| entry.get("file").and_then(|x| x.as_str()))
+        .unwrap_or("");
+    let url = resolve_entry_url(manifest_src, raw_url, &version);
+    let sha256 = entry
+        .get("sha256")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    Ok(Some(UpdateInfo {
+        version,
+        url,
+        sha256,
+        notes,
+    }))
+}
+
+/// 检查更新：返回 Ok(Some) 表示有新版本，Ok(None) 表示已是最新，Err 为错误说明。
+pub fn check(source: &str, channel: &str) -> Result<Option<UpdateInfo>, String> {
+    let src = source.trim();
+    if src.is_empty() {
+        return Err("未配置更新源：请在「更新源」填写 manifest.json 地址，或在 程序目录\\update\\ 放置 manifest.json".to_string());
+    }
+    let bytes = read_url_bytes(src, 2 * 1024 * 1024)?;
+    parse_manifest(&bytes, channel, src)
+}
+
+// ------------------------------------------------------------------ 下载
+
+/// 下载更新包到 `dir\Air724UG.new.exe`，校验 PE 头与 SHA256（清单提供时）。
+pub fn download_to(
+    info: &UpdateInfo,
+    dir: &Path,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("无法创建暂存目录 {}：{}", dir.display(), e))?;
+    let dst = dir.join("Air724UG.new.exe");
+    let _ = fs::remove_file(&dst);
+
+    if let Some(p) = local_path_of(&info.url) {
+        let md = fs::metadata(&p).map_err(|e| format!("找不到更新文件 {}：{}", p.display(), e))?;
+        let total = md.len();
+        progress(0, Some(total));
+        let mut src = fs::File::open(&p).map_err(|e| format!("无法读取更新文件：{}", e))?;
+        let mut out = fs::File::create(&dst).map_err(|e| format!("无法写入暂存文件：{}", e))?;
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut done = 0u64;
+        loop {
+            let n = src.read(&mut buf).map_err(|e| format!("读取更新文件失败：{}", e))?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n]).map_err(|e| format!("写入暂存文件失败：{}", e))?;
+            done += n as u64;
+            progress(done, Some(total));
+        }
+        out.flush().map_err(|e| format!("写入暂存文件失败：{}", e))?;
+    } else {
+        let mut file = fs::File::create(&dst).map_err(|e| format!("无法写入暂存文件：{}", e))?;
+        let total = Cell::new(None::<u64>);
+        let mut done = 0u64;
+        let res = http_fetch(
+            &info.url,
+            &mut |chunk| {
+                file.write_all(chunk)
+                    .map_err(|e| format!("写入暂存文件失败：{}", e))?;
+                done += chunk.len() as u64;
+                progress(done, total.get());
+                Ok(())
+            },
+            &mut |t| {
+                total.set(t);
+            },
+        );
+        if let Err(e) = res {
+            drop(file);
+            let _ = fs::remove_file(&dst);
+            return Err(e);
+        }
+        file.flush().map_err(|e| format!("写入暂存文件失败：{}", e))?;
+    }
+
+    // 校验：PE 头 + SHA256
+    let mut f = fs::File::open(&dst).map_err(|e| format!("无法读取暂存文件：{}", e))?;
+    let mut head = [0u8; 2];
+    if f.read_exact(&mut head).is_err() || &head != b"MZ" {
+        drop(f);
+        let _ = fs::remove_file(&dst);
+        return Err("下载的文件不是有效的 Windows 程序，已丢弃".to_string());
+    }
+    if !info.sha256.is_empty() {
+        f.seek(std::io::SeekFrom::Start(0)).ok();
+        let mut h = Sha256::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = f.read(&mut buf).map_err(|e| format!("校验失败：{}", e))?;
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+        }
+        let got = h.finalize().iter().map(|b| format!("{:02x}", b)).collect::<String>();
+        if !got.eq_ignore_ascii_case(&info.sha256) {
+            drop(f);
+            let _ = fs::remove_file(&dst);
+            return Err(format!(
+                "SHA256 校验不匹配，已丢弃下载文件（期望 {}…，实际 {}…）",
+                &info.sha256[..info.sha256.len().min(12)],
+                &got[..12]
+            ));
+        }
+    }
+    Ok(dst)
+}
+
+// ------------------------------------------------------------------ 应用更新（替换主程序）
+
+/// 暂存目录：主程序同目录下的 `.update`（同盘改名替换最快且原子）。
+pub fn stage_dir() -> PathBuf {
+    current_exe()
+        .parent()
+        .map(|p| p.join(".update"))
+        .unwrap_or_else(|| PathBuf::from(".update"))
+}
+
+/// 以新版本自身作为替换器启动（`--apply-update`），随后调用方应关闭当前进程。
+pub fn apply_update_and_restart(staging: &Path) -> Result<(), String> {
+    let target = current_exe();
+    let pid = std::process::id();
+    let mut cmd = Command::new(staging);
+    cmd.arg("--apply-update")
+        .arg(pid.to_string())
+        .arg(target.as_os_str())
+        .arg(staging.as_os_str())
+        .arg("1")
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法启动更新程序：{}", e))
+}
+
+fn wait_pid_exit(pid: u32, timeout_ms: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> *mut c_void;
+        fn WaitForSingleObject(hHandle: *mut c_void, dwMilliseconds: u32) -> u32;
+        fn CloseHandle(hObject: *mut c_void) -> i32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    let h = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if !h.is_null() {
+        unsafe {
+            WaitForSingleObject(h, timeout_ms);
+            CloseHandle(h);
+        }
+    } else {
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// `--apply-update <pid> <target_exe> <staging_exe> [relaunch:1/0]`：等待旧进程退出后替换主程序并重启。
+pub fn run_apply_update(args: &[String]) -> i32 {
+    if args.len() < 3 {
+        return 2;
+    }
+    let pid: u32 = args[0].parse().unwrap_or(0);
+    let target = PathBuf::from(&args[1]);
+    let staging = PathBuf::from(&args[2]);
+    let relaunch = args.get(3).map(|s| s == "1").unwrap_or(true);
+    wait_pid_exit(pid, 20_000);
+
+    let old_name = format!(
+        "{}.old",
+        target
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Air724UG.exe".to_string())
+    );
+    let old = target.with_file_name(old_name);
+    let mut ok = false;
+    for _ in 0..60 {
+        let _ = fs::remove_file(&old);
+        let moved_old = fs::rename(&target, &old).is_ok();
+        // 优先改名（同一运行中的 exe 允许改名），失败则退回复制覆盖
+        if fs::rename(&staging, &target).is_ok() || fs::copy(&staging, &target).is_ok() {
+            ok = true;
+            break;
+        }
+        if moved_old {
+            let _ = fs::rename(&old, &target);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    if !ok {
+        return 1;
+    }
+    let _ = fs::remove_file(&old);
+    if let Some(dir) = staging.parent() {
+        let _ = fs::remove_dir(dir);
+    }
+    if relaunch {
+        let mut cmd = Command::new(&target);
+        if let Some(dir) = target.parent() {
+            cmd.current_dir(dir);
+        }
+        let _ = cmd.spawn();
+    }
+    0
+}
+
+// ------------------------------------------------------------------ HTTP(S)：WinHTTP（系统自带，无需额外依赖）
+
+#[link(name = "winhttp")]
+extern "system" {
+    fn WinHttpOpen(
+        pszAgentW: *const u16,
+        dwAccessType: u32,
+        pszProxyW: *const u16,
+        pszProxyBypassW: *const u16,
+        dwFlags: u32,
+    ) -> *mut c_void;
+    fn WinHttpConnect(
+        hSession: *mut c_void,
+        pszServerName: *const u16,
+        nServerPort: u16,
+        dwReserved: u32,
+    ) -> *mut c_void;
+    fn WinHttpOpenRequest(
+        hConnect: *mut c_void,
+        pwszVerb: *const u16,
+        pwszObjectName: *const u16,
+        pwszVersion: *const u16,
+        pwszReferrer: *const u16,
+        ppwszAcceptTypes: *const *const u16,
+        dwFlags: u32,
+    ) -> *mut c_void;
+    fn WinHttpSendRequest(
+        hRequest: *mut c_void,
+        lpszHeaders: *const u16,
+        dwHeadersLength: u32,
+        lpOptional: *const c_void,
+        dwOptionalLength: u32,
+        dwTotalLength: u32,
+        dwContext: usize,
+    ) -> i32;
+    fn WinHttpReceiveResponse(hRequest: *mut c_void, lpReserved: *mut c_void) -> i32;
+    fn WinHttpQueryHeaders(
+        hRequest: *mut c_void,
+        dwInfoLevel: u32,
+        pwszName: *const u16,
+        lpBuffer: *mut c_void,
+        lpdwBufferLength: *mut u32,
+        lpdwIndex: *mut u32,
+    ) -> i32;
+    fn WinHttpReadData(
+        hRequest: *mut c_void,
+        lpBuffer: *mut c_void,
+        dwNumberOfBytesToRead: u32,
+        lpdwNumberOfBytesRead: *mut u32,
+    ) -> i32;
+    fn WinHttpSetOption(
+        hInternet: *mut c_void,
+        dwOption: u32,
+        lpBuffer: *mut c_void,
+        dwBufferLength: u32,
+    ) -> i32;
+    fn WinHttpSetTimeouts(
+        hInternet: *mut c_void,
+        dwResolveTimeout: i32,
+        dwConnectTimeout: i32,
+        dwSendTimeout: i32,
+        dwReceiveTimeout: i32,
+    ) -> i32;
+    fn WinHttpCloseHandle(hInternet: *mut c_void) -> i32;
+}
+
+struct WinHandle(*mut c_void);
+impl Drop for WinHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn parse_url(url: &str) -> Result<(bool, String, u16, String), String> {
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| "更新源地址无效（需以 http:// 或 https:// 开头，或为本地文件路径）".to_string())?;
+    let tls = match scheme.to_ascii_lowercase().as_str() {
+        "http" => false,
+        "https" => true,
+        _ => return Err(format!("不支持的地址协议：{}", scheme)),
+    };
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let hostport = hostport.rsplit('@').next().unwrap_or(hostport);
+    let (host, port) = if let Some(stripped) = hostport.strip_prefix('[') {
+        let (h, after) = stripped
+            .split_once(']')
+            .ok_or_else(|| "URL 主机格式错误".to_string())?;
+        let port = after
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(if tls { 443 } else { 80 });
+        (h.to_string(), port)
+    } else if let Some((h, p)) = hostport.rsplit_once(':') {
+        (
+            h.to_string(),
+            p.parse::<u16>().map_err(|_| "URL 端口无效".to_string())?,
+        )
+    } else {
+        (hostport.to_string(), if tls { 443 } else { 80 })
+    };
+    if host.is_empty() {
+        return Err("URL 缺少主机名".to_string());
+    }
+    Ok((tls, host, port, encode_path(path)))
+}
+
+/// 对路径中的非 ASCII / 空格等字符做百分号编码，其余保持原样。
+fn encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'/' | b'-' | b'_' | b'.' | b'~' | b'?' | b'&' | b'=' | b'%' | b'+' | b'#' | b':' | b'@' | b'!' | b'$' | b'\'' | b'(' | b')' | b'*' | b',' | b';'
+            );
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+/// GET 下载：分块回调 sink，on_total 在拿到 Content-Length 时回调（未知为 None）。
+fn http_fetch(
+    url: &str,
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+    on_total: &mut dyn FnMut(Option<u64>),
+) -> Result<(), String> {
+    let (tls, host, port, path) = parse_url(url)?;
+    let agent = wide(&format!("Air724UG-Flasher/{}", APP_VERSION));
+    let mut session = unsafe { WinHttpOpen(agent.as_ptr(), 4, std::ptr::null(), std::ptr::null(), 0) };
+    if session.is_null() {
+        session = unsafe { WinHttpOpen(agent.as_ptr(), 0, std::ptr::null(), std::ptr::null(), 0) };
+    }
+    if session.is_null() {
+        return Err("无法初始化 WinHTTP 会话".to_string());
+    }
+    let session = WinHandle(session);
+    unsafe {
+        WinHttpSetTimeouts(session.0, 10_000, 10_000, 20_000, 20_000);
+    }
+    let host_w = wide(&host);
+    let conn = unsafe { WinHttpConnect(session.0, host_w.as_ptr(), port, 0) };
+    if conn.is_null() {
+        return Err(format!("无法连接服务器 {}:{}", host, port));
+    }
+    let conn = WinHandle(conn);
+    let verb = wide("GET");
+    let obj = wide(&path);
+    let flags = if tls { 0x0080_0000u32 } else { 0 }; // WINHTTP_FLAG_SECURE
+    let req = unsafe {
+        WinHttpOpenRequest(
+            conn.0,
+            verb.as_ptr(),
+            obj.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            flags,
+        )
+    };
+    if req.is_null() {
+        return Err("无法创建 HTTP 请求".to_string());
+    }
+    let req = WinHandle(req);
+    // 跟随重定向（WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS）
+    let mut policy: u32 = 3;
+    unsafe {
+        WinHttpSetOption(
+            req.0,
+            88,
+            &mut policy as *mut u32 as *mut c_void,
+            4,
+        );
+    }
+    if unsafe { WinHttpSendRequest(req.0, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) } == 0 {
+        return Err(format!("请求失败：无法连接 {}:{}", host, port));
+    }
+    if unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) } == 0 {
+        return Err(format!("请求失败：{} 未响应", host));
+    }
+    let mut status: u32 = 0;
+    let mut len: u32 = 4;
+    let ok = unsafe {
+        WinHttpQueryHeaders(
+            req.0,
+            0x2000_0000 | 19, // STATUS_CODE | NUMBER
+            std::ptr::null(),
+            &mut status as *mut u32 as *mut c_void,
+            &mut len,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || status != 200 {
+        return Err(format!("服务器返回 HTTP {}", if ok == 0 { 0 } else { status }));
+    }
+    let mut clen: u64 = 0;
+    let mut len2: u32 = 8;
+    let ok_len = unsafe {
+        WinHttpQueryHeaders(
+            req.0,
+            0x2000_0000 | 2, // CONTENT_LENGTH | NUMBER
+            std::ptr::null(),
+            &mut clen as *mut u64 as *mut c_void,
+            &mut len2,
+            std::ptr::null_mut(),
+        )
+    };
+    on_total(if ok_len != 0 && clen > 0 { Some(clen) } else { None });
+
+    let mut buf = vec![0u8; 128 * 1024];
+    loop {
+        let mut got: u32 = 0;
+        let ok = unsafe {
+            WinHttpReadData(
+                req.0,
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len() as u32,
+                &mut got,
+            )
+        };
+        if ok == 0 {
+            return Err("下载中断：读取数据失败".to_string());
+        }
+        if got == 0 {
+            break;
+        }
+        sink(&buf[..got as usize])?;
+    }
+    Ok(())
+}
+
+fn read_url_bytes(url: &str, max: usize) -> Result<Vec<u8>, String> {
+    if let Some(p) = local_path_of(url) {
+        let md = fs::metadata(&p).map_err(|e| format!("无法读取更新清单 {}：{}", p.display(), e))?;
+        if md.len() as usize > max {
+            return Err("更新清单文件过大".to_string());
+        }
+        return fs::read(&p).map_err(|e| format!("无法读取更新清单 {}：{}", p.display(), e));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    http_fetch(
+        url,
+        &mut |chunk| {
+            if out.len() + chunk.len() > max {
+                return Err("更新清单内容过大".to_string());
+            }
+            out.extend_from_slice(chunk);
+            Ok(())
+        },
+        &mut |_| {},
+    )?;
+    Ok(out)
+}

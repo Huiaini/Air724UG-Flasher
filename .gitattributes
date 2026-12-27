@@ -1,0 +1,18 @@
+* text=auto eol=lf
+
+# 二进制资源不做换行转换
+*.exe binary
+*.dll binary
+*.sys binary
+*.cat binary
+*.ico binary
+*.pac binary
+*.png binary
+*.jpg binary
+
+# 驱动包内文件（inf / xml 等）原样保存，不做换行转换
+assets/driver/** -text
+
+# Windows 脚本保留 CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf

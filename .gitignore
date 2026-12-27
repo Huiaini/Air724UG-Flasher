@@ -1,0 +1,21 @@
+# 构建产物
+/target/
+**/*.rs.bk
+*.pdb
+
+# 运行数据 / 日志
+/logs/
+/firmware/
+/fw/
+*.log
+settings.json
+.update/
+
+# 固件文件绝不入库（.pac / .bin 等）
+*.pac
+*.bin
+*.pac.*
+
+# 临时文件
+*.tmp
+*.part
