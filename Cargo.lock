@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "air724ug-flasher"
-version = "1.3.20"
+version = "1.3.21"
 dependencies = [
  "chrono",
  "eframe",

@@ -494,6 +494,9 @@ pub fn is_newer(new_v: &str, cur_v: &str) -> bool {
 
 // ------------------------------------------------------------------ 更新清单
 
+/// 默认 GitHub 仓库：更新源留空且没有本地 update\manifest.json 时，直接从该仓库的 Releases 检查更新。
+pub const GITHUB_REPO: &str = "Huiaini/Air724UG-Flasher";
+
 #[derive(Clone, Debug)]
 pub struct UpdateInfo {
     pub version: String,
@@ -510,7 +513,60 @@ pub fn channel_label(ch: &str) -> &'static str {
     }
 }
 
-/// 解析更新源：用户填写优先；留空时自动查找 程序目录\update\manifest.json、D:\Air724UG\update\manifest.json。
+/// 默认更新源（GitHub Releases）。
+pub fn default_source() -> String {
+    format!("github:{}", GITHUB_REPO)
+}
+
+/// 识别 GitHub 仓库更新源，返回 `owner/repo`。
+/// 支持 `github:owner/repo`、`https://github.com/owner/repo`（可带 `/releases` 等后缀或 `.git`）。
+pub fn parse_github_source(src: &str) -> Option<String> {
+    let s = src.trim();
+    let rest = if let Some(r) = s.strip_prefix("github:") {
+        r.trim().trim_matches('/').to_string()
+    } else {
+        let low = s.to_ascii_lowercase();
+        let prefix = if low.starts_with("https://github.com/") {
+            "https://github.com/"
+        } else if low.starts_with("http://github.com/") {
+            "http://github.com/"
+        } else {
+            return None;
+        };
+        let after = &s[prefix.len()..];
+        let mut it = after.split('/');
+        let owner = it.next()?.trim();
+        let repo = it.next()?.trim().trim_end_matches(".git");
+        if owner.is_empty() || repo.is_empty() {
+            return None;
+        }
+        format!("{}/{}", owner, repo)
+    };
+    let mut it = rest.split('/');
+    let owner = it.next()?.trim();
+    let repo = it.next()?.trim().trim_end_matches(".git");
+    if owner.is_empty() || repo.is_empty() || it.next().is_some() {
+        return None;
+    }
+    Some(format!("{}/{}", owner, repo))
+}
+
+/// 更新源的人类可读说明（用于设置界面与命令行提示）。
+pub fn source_label(src: &str) -> String {
+    let s = src.trim();
+    if let Some(repo) = parse_github_source(s) {
+        format!("GitHub · {} Releases", repo)
+    } else if s.is_empty() {
+        format!("GitHub · {} Releases（默认）", GITHUB_REPO)
+    } else if s.starts_with("http://") || s.starts_with("https://") {
+        format!("自定义更新清单 · {}", s)
+    } else {
+        format!("本地更新清单 · {}", s)
+    }
+}
+
+/// 解析更新源：用户填写优先；留空时优先使用程序目录\update\manifest.json（兼容离线/自建更新源），
+/// 没有本地清单时默认对接 GitHub 仓库 Releases。
 pub fn resolve_source(user_source: &str) -> String {
     let s = user_source.trim();
     if !s.is_empty() {
@@ -526,7 +582,7 @@ pub fn resolve_source(user_source: &str) -> String {
             return c.to_string_lossy().into_owned();
         }
     }
-    String::new()
+    default_source()
 }
 
 fn local_path_of(src: &str) -> Option<PathBuf> {
@@ -643,11 +699,511 @@ fn parse_manifest(bytes: &[u8], channel: &str, manifest_src: &str) -> Result<Opt
     }))
 }
 
+// ------------------------------------------------------------------ GitHub Releases 更新源
+
+fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// 从 SHA256SUMS.txt 文本中找出指定文件名对应的 SHA-256（兼容 `hash  name` 与 `hash *name`）。
+fn parse_sha256sums(text: &str, filename: &str) -> Option<String> {
+    let want = filename.trim().to_ascii_lowercase();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut it = line.split_whitespace();
+        let Some(hash) = it.next() else { continue };
+        let rest = line[hash.len()..].trim().trim_start_matches('*').trim();
+        let name = rest.rsplit('/').next().unwrap_or(rest);
+        let h = hash.to_ascii_lowercase();
+        if is_sha256(&h) && name.to_ascii_lowercase() == want {
+            return Some(h);
+        }
+    }
+    None
+}
+
+/// 把 GitHub Release 的 Markdown 说明转成界面易读的纯文本（去掉标题符号、图片、加粗、链接等标记）。
+fn markdown_to_text(md: &str) -> String {
+    fn strip_links(s: &str) -> String {
+        let mut out = String::new();
+        let mut rest = s;
+        while let Some(i) = rest.find('[') {
+            out.push_str(&rest[..i]);
+            let after = &rest[i + 1..];
+            if let Some(j) = after.find("](") {
+                let label = &after[..j];
+                let after_url = &after[j + 2..];
+                if let Some(k) = after_url.find(')') {
+                    out.push_str(label);
+                    rest = &after_url[k + 1..];
+                    continue;
+                }
+            }
+            out.push('[');
+            rest = after;
+        }
+        out.push_str(rest);
+        out
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    for raw in md.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            if !out.last().map_or(true, |l| l.is_empty()) {
+                out.push(String::new());
+            }
+            continue;
+        }
+        // 跳过图片、徽章、HTML 注释与分隔线
+        if line.starts_with("![")
+            || line.starts_with("[![")
+            || line.starts_with("<!--")
+            || line.starts_with("---")
+            || line.starts_with("***")
+            || line.starts_with("___")
+        {
+            continue;
+        }
+        let mut s = line.to_string();
+        if s.starts_with('#') {
+            s = s.trim_start_matches('#').trim_start().to_string();
+        }
+        if let Some(r) = s
+            .strip_prefix("- ")
+            .or_else(|| s.strip_prefix("* "))
+            .or_else(|| s.strip_prefix("+ "))
+        {
+            s = format!("· {}", r);
+        }
+        s = strip_links(&s);
+        s = s.replace("**", "").replace("__", "").replace('`', "");
+        let s = s.trim().to_string();
+        if !s.is_empty() {
+            out.push(s);
+        }
+    }
+    while out.last().map_or(false, |l| l.is_empty()) {
+        out.pop();
+    }
+    let mut text = out.join("\n");
+    while text.contains("\n\n\n") {
+        text = text.replace("\n\n\n", "\n\n");
+    }
+    const MAX_CHARS: usize = 1800;
+    if text.chars().count() > MAX_CHARS {
+        text = text.chars().take(MAX_CHARS).collect::<String>() + "…";
+    }
+    text
+}
+
+fn gh_http_err(e: String, repo: &str) -> String {
+    if e.contains("HTTP 403") {
+        "GitHub API 访问受限（HTTP 403，未登录请求每小时限 60 次），请稍后再试；也可在「更新源」填写自定义 manifest.json"
+            .to_string()
+    } else if e.contains("HTTP 404") {
+        format!("找不到 GitHub 仓库 {} 的发布信息（HTTP 404）", repo)
+    } else if e.contains("HTTP 5") {
+        format!("GitHub 服务器暂时不可用（{}），请稍后再试", e)
+    } else {
+        format!("检查 GitHub 更新失败：{}（请检查网络或系统代理）", e)
+    }
+}
+
+/// 解析 GitHub Releases API 返回的 JSON 数组，选出指定通道中版本最高的发布。
+/// `current` 为当前版本号（独立参数便于测试）；没有更新时返回 Ok(None)。
+fn parse_github_releases(
+    bytes: &[u8],
+    channel: &str,
+    current: &str,
+) -> Result<Option<UpdateInfo>, String> {
+    let root: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|e| format!("GitHub 返回的数据不是有效 JSON：{}", e))?;
+    let arr = root.as_array().ok_or_else(|| {
+        let msg = root
+            .get("message")
+            .and_then(|x| x.as_str())
+            .unwrap_or("未知错误");
+        format!("GitHub API 返回错误：{}", msg)
+    })?;
+    let want_pre = channel == "beta";
+    let mut best: Option<(String, &serde_json::Value)> = None;
+    for rel in arr {
+        if rel.get("draft").and_then(|x| x.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let is_pre = rel.get("prerelease").and_then(|x| x.as_bool()).unwrap_or(false);
+        if is_pre && !want_pre {
+            continue;
+        }
+        let tag = rel.get("tag_name").and_then(|x| x.as_str()).unwrap_or("");
+        let ver = tag.trim().trim_start_matches(['v', 'V']).trim().to_string();
+        if ver.is_empty()
+            || !ver.chars().next().map_or(false, |c| c.is_ascii_digit())
+            || !ver
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+        {
+            continue;
+        }
+        let take = match &best {
+            None => true,
+            Some((bv, _)) => is_newer(&ver, bv),
+        };
+        if take {
+            best = Some((ver, rel));
+        }
+    }
+    let Some((ver, rel)) = best else {
+        return Ok(None);
+    };
+    if !is_newer(&ver, current) {
+        return Ok(None);
+    }
+    let assets = rel
+        .get("assets")
+        .and_then(|x| x.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let want_name = format!("air724ug-flasher-v{}.exe", ver).to_ascii_lowercase();
+    let pick = assets
+        .iter()
+        .find(|a| {
+            a.get("name")
+                .and_then(|x| x.as_str())
+                .map(|n| n.eq_ignore_ascii_case(&want_name))
+                .unwrap_or(false)
+        })
+        .or_else(|| {
+            assets.iter().find(|a| {
+                let n = a
+                    .get("name")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                n.ends_with(".exe") && n.contains("air724")
+            })
+        })
+        .or_else(|| {
+            assets.iter().find(|a| {
+                a.get("name")
+                    .and_then(|x| x.as_str())
+                    .map(|n| n.to_ascii_lowercase().ends_with(".exe"))
+                    .unwrap_or(false)
+            })
+        });
+    let asset = pick.ok_or_else(|| format!("v{} 的 GitHub Release 中没有找到可下载的 .exe 文件", ver))?;
+    let url = asset
+        .get("browser_download_url")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if url.is_empty() {
+        return Err(format!("v{} 的 Release 资产缺少下载地址", ver));
+    }
+    let name = asset
+        .get("name")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    // 优先使用 GitHub 资产 digest（sha256:...），缺失时回退读取 Release 中的 SHA256SUMS.txt
+    let mut sha256 = asset
+        .get("digest")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if let Some(d) = sha256.strip_prefix("sha256:") {
+        sha256 = d.trim().to_string();
+    }
+    if !is_sha256(&sha256) {
+        sha256.clear();
+    }
+    if sha256.is_empty() {
+        if let Some(sums) = assets.iter().find(|a| {
+            a.get("name")
+                .and_then(|x| x.as_str())
+                .map(|n| n.eq_ignore_ascii_case("SHA256SUMS.txt"))
+                .unwrap_or(false)
+        }) {
+            if let Some(su) = sums.get("browser_download_url").and_then(|x| x.as_str()) {
+                if let Ok(b) = read_url_bytes(su, 256 * 1024) {
+                    let text = String::from_utf8_lossy(&b);
+                    if let Some(h) = parse_sha256sums(&text, &name) {
+                        sha256 = h;
+                    }
+                }
+            }
+        }
+    }
+    let notes = markdown_to_text(rel.get("body").and_then(|x| x.as_str()).unwrap_or(""));
+    Ok(Some(UpdateInfo {
+        version: ver,
+        url,
+        sha256,
+        notes,
+    }))
+}
+
+fn check_github(repo: &str, channel: &str) -> Result<Option<UpdateInfo>, String> {
+    let api = format!(
+        "https://api.github.com/repos/{}/releases?per_page=20",
+        repo
+    );
+    let api_res = read_url_bytes(&api, 4 * 1024 * 1024)
+        .and_then(|bytes| parse_github_releases(&bytes, channel, APP_VERSION));
+    match api_res {
+        Ok(v) => Ok(v),
+        Err(api_err) => {
+            // GitHub API 未登录限 60 次/小时（共享出口 IP 很容易触发 403），
+            // 失败时自动回退到 Releases 的 Atom 订阅源（普通网页接口，不受 API 限额影响）。
+            let atom = format!("https://github.com/{}/releases.atom", repo);
+            match read_url_bytes(&atom, 2 * 1024 * 1024).and_then(|b| {
+                parse_github_atom(&String::from_utf8_lossy(&b), channel, APP_VERSION, repo)
+            }) {
+                Ok(v) => Ok(v),
+                Err(atom_err) => Err(format!(
+                    "{}；备用 Releases 订阅源也失败：{}",
+                    gh_http_err(api_err, repo),
+                    atom_err
+                )),
+            }
+        }
+    }
+}
+
+fn xml_unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < s.len() {
+        if bytes[i] == b'&' {
+            if let Some(semi) = s[i..].find(';') {
+                if semi <= 12 {
+                    let ent = &s[i + 1..i + semi];
+                    let rep: Option<char> = match ent {
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        "amp" => Some('&'),
+                        "quot" => Some('"'),
+                        "apos" => Some('\''),
+                        "nbsp" => Some(' '),
+                        _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                            u32::from_str_radix(&ent[2..], 16)
+                                .ok()
+                                .and_then(char::from_u32)
+                        }
+                        _ if ent.starts_with('#') => {
+                            ent[1..].parse::<u32>().ok().and_then(char::from_u32)
+                        }
+                        _ => None,
+                    };
+                    if let Some(c) = rep {
+                        out.push(c);
+                        i += semi + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn xml_tag_text(block: &str, tag: &str) -> Option<String> {
+    let open = format!("<{}", tag);
+    let start = block.find(&open)?;
+    let gt = block[start..].find('>')? + start;
+    if block[start..gt].trim_end().ends_with('/') {
+        return None;
+    }
+    let close = format!("</{}>", tag);
+    let end = block[gt + 1..].find(&close)? + gt + 1;
+    Some(xml_unescape(&block[gt + 1..end]))
+}
+
+fn atom_entry_tag(block: &str) -> Option<String> {
+    let key = "/releases/tag/";
+    let i = block.find(key)?;
+    let rest = &block[i + key.len()..];
+    let end = rest
+        .find(|c: char| c == '"' || c == '<' || c == '&' || c.is_whitespace())
+        .unwrap_or(rest.len());
+    let tag = &rest[..end];
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_string())
+    }
+}
+
+/// 把 GitHub Release 正文的 HTML 转成界面易读的纯文本。
+fn html_to_text(html: &str) -> String {
+    let mut s = String::with_capacity(html.len());
+    let mut chars = html.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '<' {
+            let mut tag = String::new();
+            for c2 in chars.by_ref() {
+                if c2 == '>' {
+                    break;
+                }
+                tag.push(c2);
+            }
+            let t = tag.trim().to_ascii_lowercase();
+            if t.starts_with("li") {
+                s.push_str("\n· ");
+            } else if t.starts_with("br")
+                || t.starts_with("/p")
+                || t.starts_with("/div")
+                || t.starts_with("/h")
+                || t.starts_with("/li")
+                || t.starts_with("/tr")
+                || t.starts_with("/ul")
+                || t.starts_with("/ol")
+                || t.starts_with("p")
+                || t.starts_with("h1")
+                || t.starts_with("h2")
+                || t.starts_with("h3")
+                || t.starts_with("ul")
+                || t.starts_with("ol")
+                || t.starts_with("blockquote")
+                || t.starts_with("/blockquote")
+            {
+                s.push('\n');
+            }
+            continue;
+        }
+        s.push(c);
+    }
+    let s = xml_unescape(&s);
+    let mut out: Vec<String> = Vec::new();
+    for line in s.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            if !out.last().map_or(true, |l| l.is_empty()) {
+                out.push(String::new());
+            }
+            continue;
+        }
+        let line = line.replace("**", "").replace("__", "").replace('`', "");
+        out.push(line);
+    }
+    while out.last().map_or(false, |l| l.is_empty()) {
+        out.pop();
+    }
+    let mut text = out.join("\n");
+    while text.contains("\n\n\n") {
+        text = text.replace("\n\n\n", "\n\n");
+    }
+    const MAX_CHARS: usize = 1800;
+    if text.chars().count() > MAX_CHARS {
+        text = text.chars().take(MAX_CHARS).collect::<String>() + "…";
+    }
+    text
+}
+
+/// 从 Atom 订阅源中选出指定通道里版本最高的条目，返回 (版本号, 标签, 更新说明纯文本)。
+fn atom_pick(xml: &str, channel: &str) -> Result<Option<(String, String, String)>, String> {
+    if !xml.contains("<feed") {
+        return Err("Releases 订阅源返回的内容无法识别".to_string());
+    }
+    let want_pre = channel == "beta";
+    let mut best: Option<(String, String, String)> = None; // (version, tag, notes)
+    let mut rest = xml;
+    while let Some(i) = rest.find("<entry>") {
+        let after = &rest[i + "<entry>".len()..];
+        let Some(j) = after.find("</entry>") else {
+            break;
+        };
+        let block = &after[..j];
+        rest = &after[j + "</entry>".len()..];
+        let Some(tag) = atom_entry_tag(block) else {
+            continue;
+        };
+        let ver = tag.trim().trim_start_matches(['v', 'V']).trim().to_string();
+        if ver.is_empty()
+            || !ver.chars().next().map_or(false, |c| c.is_ascii_digit())
+            || !ver
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+        {
+            continue;
+        }
+        let is_pre = ver.contains('-');
+        if is_pre && !want_pre {
+            continue;
+        }
+        let take = match &best {
+            None => true,
+            Some((bv, _, _)) => is_newer(&ver, bv),
+        };
+        if take {
+            let notes = xml_tag_text(block, "content")
+                .map(|h| html_to_text(&h))
+                .unwrap_or_default();
+            best = Some((ver, tag, notes));
+        }
+    }
+    Ok(best)
+}
+
+/// 解析 Releases 的 Atom 订阅源（API 受限时的备用通道）。
+/// 资产地址按仓库发布约定拼接：`releases/download/<tag>/Air724UG-Flasher-v<版本>.exe`，
+/// SHA-256 从同标签下的 `SHA256SUMS.txt` 读取。
+fn parse_github_atom(
+    xml: &str,
+    channel: &str,
+    current: &str,
+    repo: &str,
+) -> Result<Option<UpdateInfo>, String> {
+    let Some((ver, tag, notes)) = atom_pick(xml, channel)? else {
+        return Ok(None);
+    };
+    if !is_newer(&ver, current) {
+        return Ok(None);
+    }
+    let asset_name = format!("Air724UG-Flasher-v{}.exe", ver);
+    let url = format!(
+        "https://github.com/{}/releases/download/{}/{}",
+        repo, tag, asset_name
+    );
+    let mut sha256 = String::new();
+    let sums_url = format!(
+        "https://github.com/{}/releases/download/{}/SHA256SUMS.txt",
+        repo, tag
+    );
+    if let Ok(b) = read_url_bytes(&sums_url, 256 * 1024) {
+        let text = String::from_utf8_lossy(&b);
+        if let Some(h) = parse_sha256sums(&text, &asset_name) {
+            sha256 = h;
+        }
+    }
+    Ok(Some(UpdateInfo {
+        version: ver,
+        url,
+        sha256,
+        notes,
+    }))
+}
+
 /// 检查更新：返回 Ok(Some) 表示有新版本，Ok(None) 表示已是最新，Err 为错误说明。
+/// 支持 `github:owner/repo` / `https://github.com/owner/repo`（GitHub Releases），
+/// 以及自定义 `manifest.json` 的 http(s) 地址或本地路径。
 pub fn check(source: &str, channel: &str) -> Result<Option<UpdateInfo>, String> {
     let src = source.trim();
     if src.is_empty() {
-        return Err("未配置更新源：请在「更新源」填写 manifest.json 地址，或在 程序目录\\update\\ 放置 manifest.json".to_string());
+        return Err("未配置更新源：留空默认对接 GitHub Releases，请检查网络，或在「更新源」填写 manifest.json 地址".to_string());
+    }
+    if let Some(repo) = parse_github_source(src) {
+        return check_github(&repo, channel);
     }
     let bytes = read_url_bytes(src, 2 * 1024 * 1024)?;
     parse_manifest(&bytes, channel, src)
@@ -1107,4 +1663,114 @@ fn read_url_bytes(url: &str, max: usize) -> Result<Vec<u8>, String> {
         &mut |_| {},
     )?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r###"[
+      {
+        "tag_name": "v1.4.0-beta.1",
+        "draft": false,
+        "prerelease": true,
+        "body": "## v1.4.0-beta.1\n\n- **新功能**：支持 [GitHub](https://github.com) 更新\n- 修复 `bug`",
+        "assets": [
+          { "name": "Air724UG-Flasher-v1.4.0-beta.1.exe", "browser_download_url": "https://example.com/beta.exe", "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+        ]
+      },
+      {
+        "tag_name": "v1.3.21",
+        "draft": false,
+        "prerelease": false,
+        "body": "## Air724UG 一键刷机 v1.3.21\n\n### 更新\n- 对接 GitHub Releases\n![预览](https://example.com/a.png)",
+        "assets": [
+          { "name": "SHA256SUMS.txt", "browser_download_url": "https://example.com/sums.txt" },
+          { "name": "Air724UG-Flasher-v1.3.21.exe", "browser_download_url": "https://example.com/a.exe", "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+        ]
+      },
+      { "tag_name": "v1.9.9", "draft": true, "prerelease": false, "assets": [] }
+    ]"###;
+
+    #[test]
+    fn github_source_variants() {
+        assert_eq!(parse_github_source("github:foo/bar").as_deref(), Some("foo/bar"));
+        assert_eq!(
+            parse_github_source("https://github.com/foo/bar").as_deref(),
+            Some("foo/bar")
+        );
+        assert_eq!(
+            parse_github_source("https://github.com/foo/bar/releases/tag/v1.0.0").as_deref(),
+            Some("foo/bar")
+        );
+        assert_eq!(parse_github_source("https://example.com/manifest.json"), None);
+        assert_eq!(parse_github_source("C:\\update\\manifest.json"), None);
+    }
+
+    #[test]
+    fn github_releases_pick_channel() {
+        let stable = parse_github_releases(SAMPLE.as_bytes(), "stable", "1.3.20")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stable.version, "1.3.21");
+        assert_eq!(stable.url, "https://example.com/a.exe");
+        assert_eq!(stable.sha256, "a".repeat(64));
+        assert!(!stable.notes.contains("**"));
+        assert!(!stable.notes.contains("!["));
+        assert!(stable.notes.contains("对接 GitHub Releases"));
+
+        let beta = parse_github_releases(SAMPLE.as_bytes(), "beta", "1.3.20")
+            .unwrap()
+            .unwrap();
+        assert_eq!(beta.version, "1.4.0-beta.1");
+        assert_eq!(beta.url, "https://example.com/beta.exe");
+        assert_eq!(beta.sha256, "b".repeat(64));
+
+        assert!(parse_github_releases(SAMPLE.as_bytes(), "stable", "1.3.21")
+            .unwrap()
+            .is_none());
+        assert!(parse_github_releases(SAMPLE.as_bytes(), "beta", "1.4.0-beta.1")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn sums_and_notes() {
+        let sums = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  Air724UG-Flasher-v1.3.21.exe\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *other.exe\n";
+        assert_eq!(
+            parse_sha256sums(sums, "Air724UG-Flasher-v1.3.21.exe").as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(parse_sha256sums(sums, "missing.exe"), None);
+
+        let txt = markdown_to_text("## 标题\n\n- **加粗** 与 `代码`\n- [链接](https://x.y)\n![图](https://x.y/a.png)");
+        assert_eq!(txt, "标题\n\n· 加粗 与 代码\n· 链接");
+    }
+
+    #[test]
+    fn github_atom_fallback() {
+        let xml = r###"<?xml version="1.0"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v1.4.0-beta.1</id>
+    <link rel="alternate" type="text/html" href="https://github.com/foo/bar/releases/tag/v1.4.0-beta.1"/>
+    <title>v1.4.0-beta.1</title>
+    <content type="html">&lt;h2&gt;测试&lt;/h2&gt;&lt;ul&gt;&lt;li&gt;&lt;strong&gt;加粗&lt;/strong&gt; 内容&lt;/li&gt;&lt;/ul&gt;</content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v1.3.21</id>
+    <link rel="alternate" type="text/html" href="https://github.com/foo/bar/releases/tag/v1.3.21"/>
+    <title>v1.3.21</title>
+    <content type="html">&lt;h2&gt;标题&lt;/h2&gt;&lt;p&gt;修复 &amp;lt;版本&amp;gt; 问题&lt;/p&gt;</content>
+  </entry>
+</feed>"###;
+        let stable = atom_pick(xml, "stable").unwrap().unwrap();
+        assert_eq!(stable.0, "1.3.21");
+        assert_eq!(stable.1, "v1.3.21");
+        assert!(stable.2.contains("标题"));
+        assert!(stable.2.contains("修复 <版本> 问题"));
+        let beta = atom_pick(xml, "beta").unwrap().unwrap();
+        assert_eq!(beta.0, "1.4.0-beta.1");
+        assert!(beta.2.contains("· 加粗 内容"));
+    }
 }

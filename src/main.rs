@@ -251,6 +251,56 @@ fn main() {
         );
         return;
     }
+    // 命令行检查更新（与界面「检查更新」同一套逻辑，默认对接 GitHub Releases）
+    if args.iter().any(|a| a == "--check-update") {
+        let st = settings::load_settings();
+        let channel = args
+            .iter()
+            .position(|a| a == "--channel")
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+            .unwrap_or_else(|| st.update_channel.clone());
+        let source = args
+            .iter()
+            .position(|a| a == "--source")
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+            .unwrap_or_else(|| update::resolve_source(&st.update_source));
+        let code = match update::check(&source, &channel) {
+            Ok(Some(info)) => {
+                println!(
+                    "发现新版本 v{}（当前 v{}，{}通道）",
+                    info.version,
+                    meta::APP_VERSION,
+                    update::channel_label(&channel)
+                );
+                println!("更新源：{}", update::source_label(&source));
+                println!("下载地址：{}", info.url);
+                if !info.sha256.is_empty() {
+                    println!("SHA256：{}", info.sha256);
+                }
+                if !info.notes.trim().is_empty() {
+                    println!("更新说明：\n{}", info.notes);
+                }
+                0
+            }
+            Ok(None) => {
+                println!(
+                    "已是最新版本 v{}（{}通道）",
+                    meta::APP_VERSION,
+                    update::channel_label(&channel)
+                );
+                println!("更新源：{}", update::source_label(&source));
+                0
+            }
+            Err(e) => {
+                eprintln!("检查更新失败：{}", e);
+                2
+            }
+        };
+        assets::cleanup();
+        std::process::exit(code);
+    }
     if let Some(i) = args.iter().position(|a| a == "--install") {
         let dir = args
             .get(i + 1)

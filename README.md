@@ -53,8 +53,10 @@
 - **卸载**：设置 → 关于与更新 → 「卸载…」，删除整个安装目录（含固件、日志、设置）与桌面快捷方式
 
 ### 更新
-- 稳定版 / 测试版双通道，支持 `http(s)://` 地址或本地 `update\manifest.json`
-- 下载后校验 SHA-256，通过后由新版本自身作为替换器等待旧进程退出 → 替换主程序 → 重启
+- **默认直接对接 GitHub Releases**：更新源留空时自动查询本仓库 `Huiaini/Air724UG-Flasher` 的 Releases（稳定版只取正式版，测试版包含预发布版），程序启动时自动检查一次，有新版本时顶栏版本徽标变为琥珀色 `v当前 → v最新`，点击即可打开「设置 → 关于与更新」
+- 自动匹配 Release 中的 `Air724UG-Flasher-v<版本>.exe` 资产并展示更新说明；下载后校验 PE 头与 SHA-256（优先使用 GitHub 资产 `digest`，缺失时读取 Release 里的 `SHA256SUMS.txt`），通过后由新版本自身作为替换器等待旧进程退出 → 替换主程序 → 重启
+- GitHub API 未登录请求限 60 次/小时，受限或异常时自动回退到仓库的 Releases Atom 订阅源（普通网页接口，不受 API 限额影响），下载地址按 `releases/download/<tag>/Air724UG-Flasher-v<版本>.exe` 约定拼接
+- 仍支持自定义更新源：设置里「更新源」可填 `github:owner/repo`、`https://github.com/owner/repo`、自定义 `manifest.json` 的 `http(s)://` 地址或本地路径；程序目录 `update\manifest.json` 存在时优先使用（兼容离线/自建更新源）
 
 ### 界面
 - 无边框深蓝顶栏、自绘窗口控制按钮、卡片式布局
@@ -65,6 +67,8 @@
 ## 下载
 
 前往本仓库的 **Releases** 页面下载最新版本 `Air724UG-Flasher-v<版本>.exe`（下载后可重命名为 `Air724UG一键刷机.exe` 使用，程序功能不受文件名影响）。
+
+程序内置 GitHub 更新：旧版本可直接在「设置 → 关于与更新」点「检查更新 / 下载更新 / 立即更新并重启」升级到本仓库的最新 Release，无需手动下载。
 
 仓库附带 GitHub Actions 自动构建模板 `ci/release.yml`：将其复制为 `.github/workflows/release.yml`（在 GitHub 网页端新建同名文件即可），之后推送 `v*` 标签（如 `v1.3.20`）就会自动编译并创建 Release。
 
@@ -90,13 +94,16 @@
 | `--install [目录]` | 安装到指定目录（缺省为默认磁盘的 `Air724UG`）并创建桌面快捷方式 |
 | `--headless --pac <文件> [--count N]` | 无界面批量刷机（默认 1 台） |
 | `--demo` | 演示模式，无设备时预览界面 |
+| `--check-update [--channel stable\|beta] [--source <更新源>]` | 命令行检查更新（默认对接 GitHub Releases，发现新版本时打印下载地址、SHA-256 与更新说明） |
 | `--apply-update …` | 内部使用：更新替换器 |
 | `--cleanup-dir <目录> [毫秒]` | 内部使用：后台清理助手 |
 | `--uninstall-apply <目录> <pid> [副本路径]` | 内部使用：卸载助手 |
 
 ### 更新清单格式
 
-`update\manifest.json`（或自定义 URL / 本地路径）示例：
+**默认无需任何配置**：更新源留空且程序目录没有 `update\manifest.json` 时，直接查询 GitHub 仓库 `Huiaini/Air724UG-Flasher` 的 Releases（稳定版取正式版、测试版含预发布版），下载对应标签的 `Air724UG-Flasher-v<版本>.exe` 并校验 GitHub 资产 `digest` 或同标签下的 `SHA256SUMS.txt`；「更新源」也可填 `github:owner/repo` 或 `https://github.com/owner/repo` 指向其他仓库。
+
+如需自建更新源，可使用 `update\manifest.json`（或自定义 URL / 本地路径）：
 
 ```json
 {
@@ -145,7 +152,7 @@ cargo build --release
 │   ├── at_panel.rs         # AT 实时终端与状态解析
 │   ├── firmware.rs         # 固件查找与固件目录说明
 │   ├── settings.rs         # 设置读写与数据目录（安装版/便携版）
-│   ├── update.rs           # 更新通道、安装到任意磁盘、卸载
+│   ├── update.rs           # 更新通道（GitHub Releases / manifest）、安装到任意磁盘、卸载
 │   ├── assets.rs           # 内嵌资源按需解包与退出清理
 │   ├── ports.rs            # 串口枚举与设备识别
 │   ├── dialogs.rs          # 通用弹窗

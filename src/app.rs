@@ -1678,12 +1678,25 @@ impl App {
                         &mut self.set_update_src,
                         292.0,
                         font(FS9),
-                        "留空 = 程序目录\\update\\manifest.json",
+                        "留空 = GitHub Releases（默认）",
                     );
                     if r.lost_focus() {
                         src_commit = true;
                     }
                 });
+                ui.add_space(4.0);
+                let eff_src = update::resolve_source(&self.set_update_src);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "当前更新源：{}（留空默认从 GitHub 仓库检查更新，也可填自定义 manifest.json 地址或本地路径）",
+                            update::source_label(&eff_src)
+                        ))
+                        .font(font(FS8))
+                        .color(MUTED),
+                    )
+                    .wrap(),
+                );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -1935,6 +1948,10 @@ impl App {
             let v = self.set_update_src.trim().to_string();
             if v != self.settings.update_source {
                 self.settings.update_source = v;
+                self.upd_info = None;
+                self.upd_ready = None;
+                self.upd_msg.clear();
+                self.upd_msg_kind = 0;
                 let _ = save_settings(&self.settings);
             }
         }
