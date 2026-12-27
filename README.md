@@ -10,6 +10,19 @@
 
 ---
 
+## 界面截图
+
+以下均为程序实际运行窗口截图（演示模式 `--demo` 提供模拟 AT 数据，界面布局与连接真实模组时一致）。
+
+![主界面：AT 实时终端 + 刷机面板](docs/screenshots/01-main.png)
+
+| 首次启动：选择运行方式 | 设置与更新（安装版） |
+| :---: | :---: |
+| ![首次启动：选择运行方式](docs/screenshots/02-first-run.png)<br>**首次启动：选择运行方式** | ![设置与更新（安装版）](docs/screenshots/03-settings.png)<br>**设置与更新（安装版）** |
+| ![选择安装磁盘](docs/screenshots/04-install-drive.png)<br>**选择安装磁盘** | ![卸载确认](docs/screenshots/05-uninstall.png)<br>**卸载确认** |
+
+---
+
 ## 功能特性
 
 ### 刷机
@@ -122,6 +135,7 @@ cargo build --release
 │   ├── driver/Win7/        # Win7/8/8.1 驱动
 │   ├── sprdflash.exe       # 展锐下载器
 │   └── icon.ico            # 程序图标
+├── docs/screenshots/       # 实际运行窗口截图（README 展示）
 ├── src/
 │   ├── main.rs             # 入口与命令行模式（刷机/安装/卸载/清理助手）
 │   ├── app.rs              # 主界面、设置、首次启动选择、安装/卸载对话框
