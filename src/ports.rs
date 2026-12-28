@@ -21,28 +21,32 @@ pub struct PortInfo {
     pub location: Option<String>,
 }
 
+/// 枚举本机串口；枚举失败返回 None（用于区分「确实没有串口」与「枚举瞬时失败」）。
+pub fn comports_checked() -> Option<Vec<PortInfo>> {
+    let ports = serialport::available_ports().ok()?;
+    let mut out = Vec::new();
+    for p in ports {
+        let mut info = PortInfo {
+            device: p.port_name.clone(),
+            ..Default::default()
+        };
+        if let SerialPortType::UsbPort(u) = p.port_type {
+            info.vid = Some(u.vid);
+            info.pid = Some(u.pid);
+            info.manufacturer = u.manufacturer.unwrap_or_default();
+            info.description = u.product.unwrap_or_default().trim().to_string();
+            info.hwid = u.serial_number.unwrap_or_default();
+            info.interface = u.interface;
+            info.location = u.location.map(|l| l.to_string());
+        }
+        out.push(info);
+    }
+    Some(out)
+}
+
 /// 枚举本机串口（失败返回空列表，不抛错）。
 pub fn comports() -> Vec<PortInfo> {
-    let mut out = Vec::new();
-    if let Ok(ports) = serialport::available_ports() {
-        for p in ports {
-            let mut info = PortInfo {
-                device: p.port_name.clone(),
-                ..Default::default()
-            };
-            if let SerialPortType::UsbPort(u) = p.port_type {
-                info.vid = Some(u.vid);
-                info.pid = Some(u.pid);
-                info.manufacturer = u.manufacturer.unwrap_or_default();
-                info.description = u.product.unwrap_or_default().trim().to_string();
-                info.hwid = u.serial_number.unwrap_or_default();
-                info.interface = u.interface;
-                info.location = u.location.map(|l| l.to_string());
-            }
-            out.push(info);
-        }
-    }
-    out
+    comports_checked().unwrap_or_default()
 }
 
 /// 刷机工具用的端口文本：device + description + hwid + manufacturer（大写）。

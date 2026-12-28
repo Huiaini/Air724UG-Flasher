@@ -1,7 +1,7 @@
 //! 刷机引擎核心：1:1 移植原版 engine.pyc 的全部行为
 //! （工作目录/固件快照/下载器准备/端口识别/FlashEngine 状态机/驱动安装/测试模式/开机信息查询）。
 use crate::ports::{
-    comports, is_at_port, is_download_port, is_luat_port, port_key, PortInfo,
+    comports, comports_checked, is_at_port, is_download_port, is_luat_port, port_key, PortInfo,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -1011,6 +1011,43 @@ pub fn query_device_info(device: &str, baud: u32) -> HashMap<String, Option<Stri
     info
 }
 
+/// 通过 AT+CGSN 读取模块 IMEI（读不到返回空串）。
+fn query_imei(ser: &mut dyn serialport::SerialPort) -> String {
+    let _ = ser.clear(serialport::ClearBuffer::Input);
+    if ser.write_all(b"AT+CGSN\r\n").is_err() {
+        return String::new();
+    }
+    let _ = ser.flush();
+    let mut raw: Vec<u8> = Vec::new();
+    let deadline = Instant::now() + Duration::from_millis(700);
+    let mut buf = [0u8; 512];
+    while Instant::now() < deadline {
+        match ser.read(&mut buf) {
+            Ok(n) if n > 0 => {
+                raw.extend_from_slice(&buf[..n]);
+                let s = String::from_utf8_lossy(&raw).to_uppercase();
+                if s.contains("OK") || s.contains("ERROR") {
+                    break;
+                }
+            }
+            _ => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    let s = String::from_utf8_lossy(&raw);
+    find_digits_token(&s, 15, 15).unwrap_or_default()
+}
+
+/// 打开指定 AT 串口读取模块 IMEI（失败返回空串）。
+fn read_imei(device: &str) -> String {
+    match serialport::new(device, 115200)
+        .timeout(Duration::from_millis(200))
+        .open()
+    {
+        Ok(mut ser) => query_imei(ser.as_mut()),
+        Err(_) => String::new(),
+    }
+}
+
 // --------------------------------------------------------------------------- //
 // 刷机引擎
 // --------------------------------------------------------------------------- //
@@ -1045,8 +1082,8 @@ pub struct FlashEngine {
 
     done: Mutex<HashSet<String>>,
     failed: Mutex<HashSet<String>>,
-    seen_absent: Mutex<HashSet<String>>,
-    absent_since: Mutex<HashMap<String, f64>>,
+    /// 触发下载前读到的模块 IMEI（按 USB 位置键）：用于识别烧录完成后重启回来的是不是同一块模块
+    imei_before: Mutex<HashMap<String, String>>,
     attempts: Mutex<HashMap<String, u32>>,
     at_attempts: Mutex<HashMap<String, u32>>,
     next_try: Mutex<HashMap<String, f64>>,
@@ -1078,15 +1115,16 @@ impl FlashEngine {
             emit_fn: emit,
             log_dir,
             timeout: 240.0,
-            reboot_timeout: 8.0,
+            // 烧录完成后等待模块重启回 AT 模式的最长时间：期间保持完成标记不被清除，
+            // 避免模块重启稍慢时被误判成已拔下/新设备而重复烧录
+            reboot_timeout: 15.0,
             trigger_timeout: 30.0,
             max_attempts: 2,
             trigger_retries: 2,
             baud: 115200,
             done: Mutex::new(HashSet::new()),
             failed: Mutex::new(HashSet::new()),
-            seen_absent: Mutex::new(HashSet::new()),
-            absent_since: Mutex::new(HashMap::new()),
+            imei_before: Mutex::new(HashMap::new()),
             attempts: Mutex::new(HashMap::new()),
             at_attempts: Mutex::new(HashMap::new()),
             next_try: Mutex::new(HashMap::new()),
@@ -1309,8 +1347,7 @@ impl FlashEngine {
     fn forget(&self, key: &str) {
         self.done.lock().unwrap().remove(key);
         self.failed.lock().unwrap().remove(key);
-        self.seen_absent.lock().unwrap().remove(key);
-        self.absent_since.lock().unwrap().remove(key);
+        self.imei_before.lock().unwrap().remove(key);
         self.attempts.lock().unwrap().remove(key);
         self.at_attempts.lock().unwrap().remove(key);
         self.next_try.lock().unwrap().remove(key);
@@ -1318,63 +1355,28 @@ impl FlashEngine {
         self.dl_seen_at.lock().unwrap().remove(key);
     }
 
-    fn is_tracked(&self, key: &str) -> bool {
-        self.done.lock().unwrap().contains(key) || self.failed.lock().unwrap().contains(key)
-    }
-
+    /// 设备去抖状态清理。
+    ///
+    /// 已刷完（done）/ 已跳过（failed）的模块只要还插在同一个 USB 位置（仍能枚举到该位置键），
+    /// 就一直保留标记，绝不再次触发下载/烧录（连续刷机模式下模块刷完自动重启回到 AT 模式时，
+    /// 不会被误判成新设备而二次烧录）。只有当该 USB 位置确实枚举不到（模块已拔下）时，
+    /// 才清除标记，允许同一位置接入下一块模块；拔插后重插同一块也可重新尝试。
     fn reap(&self, keys_now: &HashSet<String>) {
-        let now = now_secs();
-        // 1) seen_absent 中已不在 keys_now 的
-        let gone: Vec<String> = self
-            .seen_absent
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|k| !keys_now.contains(*k))
-            .cloned()
-            .collect();
-        for k in gone {
-            if self.is_tracked(&k) {
-                self.log(&format!("检测到 USB 位置 {} 重新接入设备", k), "dim");
+        let tracked: Vec<String> = {
+            let done = self.done.lock().unwrap();
+            let failed = self.failed.lock().unwrap();
+            done.iter().chain(failed.iter()).cloned().collect()
+        };
+        for k in tracked {
+            if !keys_now.contains(&k) {
+                self.log(
+                    &format!("检测到 USB 位置 {} 的模块已拔出，等待下一块设备接入", k),
+                    "dim",
+                );
                 self.forget(&k);
             }
         }
-        // 2) done|failed 中仍在 keys_now 的
-        let tracked_present: Vec<String> = {
-            let done = self.done.lock().unwrap();
-            let failed = self.failed.lock().unwrap();
-            done.iter()
-                .chain(failed.iter())
-                .filter(|k| keys_now.contains(*k))
-                .cloned()
-                .collect()
-        };
-        for k in tracked_present {
-            let already = self.seen_absent.lock().unwrap().contains(&k);
-            if !already {
-                self.seen_absent.lock().unwrap().insert(k.clone());
-                self.absent_since.lock().unwrap().insert(k.clone(), now);
-            } else {
-                let since = *self.absent_since.lock().unwrap().get(&k).unwrap_or(&now);
-                if now - since > 8.0 {
-                    self.forget(&k);
-                }
-            }
-        }
-        // 3) 不在 keys_now 的从 seen_absent / absent_since 清理
-        let stale: Vec<String> = self
-            .seen_absent
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|k| !keys_now.contains(*k))
-            .cloned()
-            .collect();
-        for k in stale {
-            self.seen_absent.lock().unwrap().remove(&k);
-            self.absent_since.lock().unwrap().remove(&k);
-        }
-        // 4) dl_seen_at 中不在 keys_now 的
+        // 清理不在 keys_now 里的去抖计时（下载口稳定计时）
         let dl_stale: Vec<String> = self
             .dl_seen_at
             .lock()
@@ -1394,7 +1396,15 @@ impl FlashEngine {
         if announced && was_busy {
             self.idle_announced.store(true, Ordering::SeqCst);
             self.was_busy.store(false, Ordering::SeqCst);
-            self.state("等待设备接入 ...（插上模块 USB 即可自动开始）", "muted");
+            let has_done = !self.done.lock().unwrap().is_empty();
+            if has_done {
+                self.state(
+                    "烧录完成，请拔下已刷模块，接入下一块将自动开始 ...",
+                    "muted",
+                );
+            } else {
+                self.state("等待设备接入 ...（插上模块 USB 即可自动开始）", "muted");
+            }
         }
     }
 
@@ -1404,7 +1414,10 @@ impl FlashEngine {
         if self.stop_event.load(Ordering::SeqCst) {
             return;
         }
-        let all_ports = comports();
+        // 串口枚举失败（瞬时错误）时跳过本轮，避免误判「设备已拔出」而清掉已完成标记
+        let Some(all_ports) = comports_checked() else {
+            return;
+        };
         let keys_now: HashSet<String> = all_ports.iter().map(port_key).collect();
         self.reap(&keys_now);
         if all_ports.is_empty() {
@@ -1581,7 +1594,7 @@ impl FlashEngine {
             if self.stop_event.load(Ordering::SeqCst) {
                 return;
             }
-            let (status, resp) = self.try_trigger(&p.device, blind);
+            let (status, resp) = self.try_trigger(p, blind);
             if status == "sent" {
                 chosen = Some(p.clone());
                 break;
@@ -1611,7 +1624,7 @@ impl FlashEngine {
                 }
                 let p0 = &ats[0];
                 let k0 = port_key(p0);
-                let (status, resp) = self.try_trigger(&p0.device, true);
+                let (status, resp) = self.try_trigger(p0, true);
                 if status == "sent" {
                     chosen = Some(p0.clone());
                 } else {
@@ -1698,7 +1711,8 @@ impl FlashEngine {
     }
 
     /// 尝试让 AT 口模块进入下载模式：返回 ("sent"|"noat"|"busy", resp)。
-    fn try_trigger(&self, device: &str, blind: bool) -> (&'static str, String) {
+    fn try_trigger(&self, p: &PortInfo, blind: bool) -> (&'static str, String) {
+        let device = p.device.as_str();
         let mut ser = match serialport::new(device, self.baud)
             .timeout(Duration::from_millis(400))
             .open()
@@ -1722,6 +1736,11 @@ impl FlashEngine {
         }
         if !blind && String::from_utf8_lossy(&r1).to_uppercase().contains("OK") {
             return ("noat", String::new());
+        }
+        // 进入下载模式前记录模块 IMEI：烧录完成后用它判断重启回来的是同一块模块还是新换上的模块
+        let imei = query_imei(ser.as_mut());
+        if !imei.is_empty() {
+            self.imei_before.lock().unwrap().insert(port_key(p), imei);
         }
         if let Err(e) = ser.write_all(b"AT*DOWNLOAD=1\r\n") {
             return ("busy", format!("写入失败: {}", e));
@@ -1776,6 +1795,7 @@ impl FlashEngine {
     }
 
     fn post_flash(&self, key: &str, _dev: &str) {
+        // 先打上完成标记：只要模块还插在同一个 USB 位置，就不会被再次触发下载/烧录
         self.done.lock().unwrap().insert(key.to_string());
         let mut deadline = now_secs() + self.reboot_timeout;
         let mut at_seen: Option<PortInfo> = None;
@@ -1801,6 +1821,41 @@ impl FlashEngine {
             thread::sleep(Duration::from_millis(300));
         }
         if let Some(p) = at_seen {
+            // 核对重启后回到 AT 模式的模块是不是刚烧录的那一块：
+            // 若 IMEI 与原模块不同，说明操作员在模块重启期间已换上下一块模块，清除完成标记让新模块立即开始烧录
+            let before = self
+                .imei_before
+                .lock()
+                .unwrap()
+                .get(key)
+                .cloned()
+                .unwrap_or_default();
+            if !before.is_empty() {
+                let mut after = String::new();
+                let t_wait = Instant::now();
+                while t_wait.elapsed().as_secs_f64() < 3.0 {
+                    if self.stop_event.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    after = read_imei(&p.device);
+                    if !after.is_empty() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(250));
+                }
+                if !after.is_empty() && after != before {
+                    self.log(
+                        &format!(
+                            "检测到 USB 位置 {} 已换上新的模块（IMEI {} → {}），继续烧录下一块 ...",
+                            key, before, after
+                        ),
+                        "accent",
+                    );
+                    self.forget(key);
+                    self.was_busy.store(true, Ordering::SeqCst);
+                    return;
+                }
+            }
             self.log(
                 &format!(
                     "模块已重启回到正常工作模式: {} → 请拔下模块，换下一块",
