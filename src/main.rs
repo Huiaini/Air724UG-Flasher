@@ -228,6 +228,74 @@ fn run_uninstall_apply(args: &[String]) -> i32 {
     code
 }
 
+/// 单实例互斥体名称（会话内全局：同一用户桌面下无论从哪个目录启动的本程序都互斥，避免抢占串口 / 下载口）。
+const SINGLE_INSTANCE_MUTEX: &str = "Luat8910Flasher_SingleInstance";
+
+/// 单实例保护：返回 true 表示本进程是唯一实例（已持有互斥体，进程退出时由系统自动释放）。
+/// 若已有实例在运行：把已运行窗口切到前台、弹提示后返回 false（调用方应直接退出）。
+fn single_instance_guard() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(attrs: *mut core::ffi::c_void, initial_owner: i32, name: *const u16) -> *mut core::ffi::c_void;
+        fn GetLastError() -> u32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(class: *const u16, title: *const u16) -> isize;
+        fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+    }
+    let name: Vec<u16> = SINGLE_INSTANCE_MUTEX
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
+    let last_err = unsafe { GetLastError() };
+    // 句柄故意不关闭：进程退出时系统自动释放；句柄为 0 视为创建失败，不阻止启动
+    if handle.is_null() {
+        return true;
+    }
+    let already = last_err == 183; // ERROR_ALREADY_EXISTS
+    if !already {
+        return true;
+    }
+    // 找到已运行的窗口并切到前台（兼容旧版标题「Air724UG 一键刷机」）
+    let mut existing: isize = 0;
+    for _ in 0..10 {
+        for title in [APP_TITLE, update::LEGACY_APP_TITLE] {
+            let t: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+            let h = unsafe { FindWindowW(std::ptr::null(), t.as_ptr()) };
+            if h != 0 && unsafe { IsWindowVisible(h) } != 0 {
+                existing = h;
+                break;
+            }
+        }
+        if existing != 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if existing != 0 {
+        unsafe {
+            ShowWindow(existing, 9); // SW_RESTORE
+            SetForegroundWindow(existing);
+        }
+    }
+    message_box(
+        APP_TITLE,
+        "程序已经在运行中，不能重复打开（避免多个窗口抢占串口 / 下载口）。\n\n请使用已打开的窗口。",
+        false,
+    );
+    if existing != 0 {
+        unsafe {
+            ShowWindow(existing, 9);
+            SetForegroundWindow(existing);
+        }
+    }
+    false
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // 更新替换器模式：新版本自身等待旧进程退出后替换主程序并重启
@@ -238,7 +306,7 @@ fn main() {
     if let Some(i) = args.iter().position(|a| a == "--rename-exe") {
         std::process::exit(update::run_rename_exe(&args[i + 1..]));
     }
-    // 旧安装目录迁移助手：等待旧进程退出后把 X://Air724UG 改名为 X://Luat8910 并刷新快捷方式、重新启动
+    // 旧安装目录迁移助手：等待旧进程退出后把 X:\Air724UG 改名为 X://Luat8910 并刷新快捷方式、重新启动
     if let Some(i) = args.iter().position(|a| a == "--migrate-install") {
         std::process::exit(update::run_migrate_install(&args[i + 1..]));
     }
@@ -334,7 +402,11 @@ fn main() {
         run_headless(&args);
         return;
     }
-    // 旧版安装目录迁移：若当前运行在 X://Air724UG（旧安装目录），派生迁移助手并在退出后
+    // 单实例保护：禁止多开，避免多个窗口同时占用串口 / 下载口（已在运行时切到已有窗口并退出）
+    if !single_instance_guard() {
+        return;
+    }
+    // 旧版安装目录迁移：若当前运行在 X:\Air724UG（旧安装目录），派生迁移助手并在退出后
     // 把目录整体改名为 X://Luat8910、统一主程序名、刷新快捷方式并从新目录重新启动。
     // 迁移失败回退启动时会带 --skip-migrate 参数，避免反复重启。
     if !args.iter().any(|a| a == "--skip-migrate") && update::schedule_install_migration() {
