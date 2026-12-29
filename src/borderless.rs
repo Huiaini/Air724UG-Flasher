@@ -54,6 +54,24 @@ const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_FRAMECHANGED: u32 = 0x0020;
 
+/// 把窗口裁剪为圆角矩形（独立提示窗用；SetWindowRgn 成功后区域归系统所有）。
+pub fn round_window(hwnd: isize, w: i32, h: i32, radius: i32) {
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, w: i32, h: i32) -> isize;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowRgn(hwnd: isize, hrgn: isize, redraw: i32) -> i32;
+    }
+    unsafe {
+        let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
+        if rgn != 0 {
+            SetWindowRgn(hwnd, rgn, 1);
+        }
+    }
+}
+
 /// 按窗口标题查找顶层窗口句柄（本程序只有一个主窗口，标题唯一）。
 pub fn find_window(title: &str) -> isize {
     let w: Vec<u16> = OsStr::new(title).encode_wide().chain(Some(0)).collect();

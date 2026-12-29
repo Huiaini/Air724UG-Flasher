@@ -327,6 +327,7 @@ impl FlashPanel {
     // ------------------------------------------------------------------ 绘制
     pub fn show(&mut self, ui: &mut Ui, actions: &mut FlashActions) {
         egui::TopBottomPanel::top("flash_top_panel")
+            .show_separator_line(false)
             .frame(egui::Frame::none().fill(PAGE_BG).inner_margin(Margin::ZERO))
             .show_inside(ui, |ui| self.top_ui(ui, actions));
         egui::CentralPanel::default()
@@ -618,7 +619,6 @@ impl FlashPanel {
             let rect = ui.allocate_space(area).1;
             let p = ui.painter();
             p.rect_filled(rect, Rounding::same(6.0), LOG_BG);
-            p.rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0, BORDER));
             let mut child = ui.child_ui(rect.shrink(1.0), Layout::top_down(Align::Min), None);
             egui::Frame::none()
                 .inner_margin(Margin::symmetric(10.0, 8.0))

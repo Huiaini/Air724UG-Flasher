@@ -10,8 +10,10 @@ mod engine;
 mod firmware;
 mod flash_panel;
 mod meta;
+mod notice;
 mod ports;
 mod settings;
+mod single;
 mod theme;
 mod update;
 
@@ -19,7 +21,7 @@ use meta::APP_TITLE;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-fn message_box(title: &str, text: &str, is_err: bool) {
+pub(crate) fn message_box(title: &str, text: &str, is_err: bool) {
     #[link(name = "user32")]
     extern "system" {
         fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, utype: u32) -> i32;
@@ -192,19 +194,19 @@ fn run_uninstall_apply(args: &[String]) -> i32 {
     let title = format!("{} v{}", APP_TITLE, meta::APP_VERSION);
     let code = match update::uninstall_cleanup(&dir) {
         Ok(()) => {
-            message_box(
-                &title,
+            notice::show(
+                "卸载完成",
                 &format!(
                     "已卸载 {}。\n\n已删除安装目录 {}（含固件、日志、设置）与桌面快捷方式。",
                     APP_TITLE,
                     dir.display()
                 ),
-                false,
+                0,
             );
             0
         }
         Err(e) => {
-            message_box(&title, &format!("卸载未完成：\n{}", e), true);
+            notice::show("卸载未完成", &e, 2);
             1
         }
     };
@@ -234,6 +236,10 @@ const SINGLE_INSTANCE_MUTEX: &str = "Luat8910Flasher_SingleInstance";
 /// 单实例保护：返回 true 表示本进程是唯一实例（已持有互斥体，进程退出时由系统自动释放）。
 /// 若已有实例在运行：把已运行窗口切到前台、弹提示后返回 false（调用方应直接退出）。
 fn single_instance_guard() -> bool {
+    // 测试/自动化场景可用环境变量 LUAT8910_ALLOW_MULTI=1 临时放行多开
+    if std::env::var("LUAT8910_ALLOW_MULTI").ok().as_deref() == Some("1") {
+        return true;
+    }
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateMutexW(attrs: *mut core::ffi::c_void, initial_owner: i32, name: *const u16) -> *mut core::ffi::c_void;
@@ -282,11 +288,9 @@ fn single_instance_guard() -> bool {
             SetForegroundWindow(existing);
         }
     }
-    message_box(
-        APP_TITLE,
-        "程序已经在运行中，不能重复打开（避免多个窗口抢占串口 / 下载口）。\n\n请使用已打开的窗口。",
-        false,
-    );
+    // 通过命名事件通知主实例在自己的窗口里弹出主题提示（新实例不创建任何窗口，立即退出，
+    // 连续点击时不会出现多个提示窗口叠加/闪烁）
+    crate::single::notify_existing();
     if existing != 0 {
         unsafe {
             ShowWindow(existing, 9);
@@ -384,17 +388,18 @@ fn main() {
             .map(PathBuf::from)
             .unwrap_or_else(update::default_install_dir);
         let title = format!("{} v{}", APP_TITLE, meta::APP_VERSION);
+        let _ = &title;
         match update::install_to(&dir) {
-            Ok(p) => message_box(
-                &title,
+            Ok(p) => notice::show(
+                "安装完成",
                 &format!(
                     "已安装到：\n{}\n\n已在桌面创建快捷方式「{}」。\n之后可直接用桌面快捷方式启动，更新会自动替换该主程序。",
                     p.display(),
                     APP_TITLE
                 ),
-                false,
+                0,
             ),
-            Err(e) => message_box(&title, &format!("安装失败：\n{}", e), true),
+            Err(e) => notice::show("安装失败", &e, 2),
         }
         return;
     }

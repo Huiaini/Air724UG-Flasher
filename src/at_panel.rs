@@ -2330,6 +2330,7 @@ impl AtPanel {
     // ------------------------------------------------------------------ 绘制
     pub fn show(&mut self, ui: &mut Ui) {
         egui::TopBottomPanel::top("at_toolbar_panel")
+            .show_separator_line(false)
             .frame(
                 egui::Frame::none()
                     .fill(PAGE_BG)
@@ -2342,6 +2343,7 @@ impl AtPanel {
             )
             .show_inside(ui, |ui| self.toolbar_ui(ui));
         egui::TopBottomPanel::bottom("at_console_panel")
+            .show_separator_line(false)
             .frame(egui::Frame::none().fill(PAGE_BG).inner_margin(Margin::ZERO))
             .show_inside(ui, |ui| self.console_ui(ui));
         egui::CentralPanel::default()
@@ -2600,11 +2602,6 @@ impl AtPanel {
             let area_rect = ui.allocate_space(area_size).1;
             let p = ui.painter();
             p.rect_filled(area_rect, Rounding::same(6.0), pal.bg);
-            p.rect_stroke(
-                area_rect,
-                Rounding::same(6.0),
-                Stroke::new(1.0, pal.log_border),
-            );
             let inner_rect = area_rect.shrink2(Vec2::new(1.0, 1.0));
             let mut child = ui.child_ui(
                 inner_rect,

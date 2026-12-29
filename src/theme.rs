@@ -184,7 +184,6 @@ pub fn setup_style(ctx: &egui::Context) {
 pub fn card_frame(pad_x: f32, pad_y: f32) -> egui::Frame {
     egui::Frame::none()
         .fill(CARD)
-        .stroke(Stroke::new(1.0, BORDER))
         .rounding(Rounding::same(10.0))
         .inner_margin(Margin::symmetric(pad_x, pad_y))
 }
@@ -405,6 +404,64 @@ pub fn pill(ui: &mut Ui, text: &str, bg: Color32, fg: Color32, font_id: FontId, 
         let g = p.layout_no_wrap(text.to_string(), font_id, fg);
         let pos = rect.center() - g.size() / 2.0;
         p.galley(pos, g, fg);
+    }
+}
+
+/// 内嵌应用图标（icon.ico 中尺寸最大的 PNG 帧）字节，用作界面品牌 Logo。
+fn logo_png_bytes() -> Option<Vec<u8>> {
+    let ico = crate::assets::asset_bytes("icon.ico")?;
+    if ico.len() < 6 {
+        return None;
+    }
+    let n = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    let mut best: Option<(u32, usize, usize)> = None;
+    for i in 0..n {
+        let o = 6 + i * 16;
+        if o + 16 > ico.len() {
+            break;
+        }
+        let w = if ico[o] == 0 { 256u32 } else { ico[o] as u32 };
+        let h = if ico[o + 1] == 0 { 256u32 } else { ico[o + 1] as u32 };
+        let size = u32::from_le_bytes([ico[o + 8], ico[o + 9], ico[o + 10], ico[o + 11]]) as usize;
+        let off = u32::from_le_bytes([ico[o + 12], ico[o + 13], ico[o + 14], ico[o + 15]]) as usize;
+        if off + size <= ico.len() && &ico[off..off + 4] == b"\x89PNG" {
+            let side = w.min(h);
+            if best.map_or(true, |(b, _, _)| side > b) {
+                best = Some((side, off, size));
+            }
+        }
+    }
+    let (_, off, size) = best?;
+    Some(ico[off..off + size].to_vec())
+}
+
+/// 应用 Logo 纹理：首次调用时从内嵌 icon.ico 解码并缓存到 egui 临时数据中。
+pub fn app_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let id = egui::Id::new("luat8910_app_logo_tex");
+    if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return Some(t);
+    }
+    let png = logo_png_bytes()?;
+    let icon = eframe::icon_data::from_png_bytes(&png).ok()?;
+    let img = egui::ColorImage::from_rgba_unmultiplied(
+        [icon.width as usize, icon.height as usize],
+        &icon.rgba,
+    );
+    let tex = ctx.load_texture("app_logo", img, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    Some(tex)
+}
+
+/// 绘制品牌 Logo（内嵌 icon.ico 的圆形标识）；加载失败时退回「8910」文字徽标。
+pub fn logo_badge(ui: &mut Ui, size: f32) {
+    if let Some(tex) = app_logo(ui.ctx()) {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+        if ui.is_rect_visible(rect) {
+            let uv = egui::Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
+            ui.painter().image(tex.id(), rect, uv, Color32::WHITE);
+        }
+    } else {
+        icon_badge(ui, size, size * 0.28, ACCENT, None, "8910", Color32::WHITE, bold(size * 0.42));
     }
 }
 

@@ -335,7 +335,6 @@ pub fn signing_dialog(ctx: &egui::Context, hint_until: &mut f64) -> bool {
             // 提示条
             egui::Frame::none()
                 .fill(GREEN_SOFT)
-                .stroke(Stroke::new(1.0, Color32::from_rgb(0xC3, 0xE6, 0xD2)))
                 .rounding(Rounding::same(8.0))
                 .inner_margin(Margin::symmetric(12.0, 8.0))
                 .show(ui, |ui| {
@@ -625,7 +624,6 @@ pub fn device_info_dialog(
             if let Some(err) = &err {
                 egui::Frame::none()
                     .fill(RED_SOFT)
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(0xF3, 0xC6, 0xC6)))
                     .rounding(Rounding::same(10.0))
                     .inner_margin(Margin::symmetric(14.0, 12.0))
                     .show(ui, |ui| {
@@ -647,7 +645,6 @@ pub fn device_info_dialog(
                 let cbg = Color32::from_rgb(0xFA, 0xFB, 0xFD);
                 egui::Frame::none()
                     .fill(cbg)
-                    .stroke(Stroke::new(1.0, LINE))
                     .rounding(Rounding::same(10.0))
                     .inner_margin(Margin {
                         left: 16.0,
@@ -935,22 +932,24 @@ pub fn msg_box_dialog(ctx: &egui::Context, title: &str, text: &str, kind: u8) ->
                 });
             });
             ui.add_space(12.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if button(
-                    ui,
-                    "确定",
-                    BtnKind::Primary,
-                    true,
-                    bold(FS9),
-                    20.0,
-                    6.0,
-                    0.0,
-                    7.0,
-                )
-                .clicked()
-                {
-                    close = true;
-                }
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(
+                        ui,
+                        "确定",
+                        BtnKind::Primary,
+                        true,
+                        bold(FS9),
+                        20.0,
+                        6.0,
+                        0.0,
+                        7.0,
+                    )
+                    .clicked()
+                    {
+                        close = true;
+                    }
+                });
             });
         });
     close
@@ -994,7 +993,7 @@ pub fn support_dialog(ctx: &egui::Context) -> bool {
             let screen_h = ctx.screen_rect().height();
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
-                icon_badge(ui, 34.0, 9.0, ACCENT, None, "8910", Color32::WHITE, bold(FS11));
+                crate::theme::logo_badge(ui, 34.0);
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;

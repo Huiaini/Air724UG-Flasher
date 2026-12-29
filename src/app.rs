@@ -17,7 +17,9 @@ use eframe::egui::{
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
 use std::time::Duration;
 
 const FONT_PRESETS: [(&str, &str); 4] = [
@@ -114,6 +116,8 @@ pub struct App {
     uninstall_dir: Option<PathBuf>,
     // ---- 模块支持说明弹窗 ----
     support_intro_open: bool,
+    /// 收到重复启动通知（由单实例通知线程置位）
+    dup_notice: Arc<AtomicBool>,
 }
 
 impl App {
@@ -206,7 +210,9 @@ impl App {
             uninstall_open: false,
             uninstall_dir: None,
             support_intro_open: false,
+            dup_notice: Arc::new(AtomicBool::new(false)),
         };
+        crate::single::spawn_notify_listener(cc.egui_ctx.clone(), app.dup_notice.clone());
         app.at.emit_note("info", "合宙 8910 模块 AT 实时终端已就绪");
         // 最小窗口尺寸按缩放后的尺寸设置（与原版一致：900×640 × 有效系数）
         let s = app.settings.font_scale;
@@ -570,6 +576,7 @@ impl App {
     fn header_ui(&mut self, ctx: &Context) {
         let maximized = self.pseudo_max;
         egui::TopBottomPanel::top("header_panel")
+            .show_separator_line(false)
             .exact_height(56.0)
             .frame(egui::Frame::none().fill(NAVY))
             .show(ctx, |ui| {
@@ -594,16 +601,7 @@ impl App {
                 }
                 ui.horizontal_centered(|ui| {
                     ui.add_space(14.0);
-                    icon_badge(
-                        ui,
-                        32.0,
-                        8.0,
-                        ACCENT,
-                        None,
-                        "8910",
-                        Color32::WHITE,
-                        bold(16.0),
-                    );
+                    crate::theme::logo_badge(ui, 34.0);
                     ui.add_space(8.0);
                     ui.vertical(|ui| {
                         ui.add_space(2.0);
@@ -917,6 +915,7 @@ impl App {
         let top = if compact { 6.0 } else { 10.0 };
         let pad_y = if compact { 6.0 } else { 10.0 };
         egui::TopBottomPanel::top("summary_panel")
+            .show_separator_line(false)
             .frame(
                 egui::Frame::none()
                     .fill(PAGE_BG)
@@ -999,16 +998,7 @@ impl App {
                             |ui| {
                                 ui.set_min_width(brand_w);
                                 ui.spacing_mut().item_spacing.x = 10.0;
-                                icon_badge(
-                                    ui,
-                                    42.0,
-                                    11.0,
-                                    ACCENT,
-                                    None,
-                                    "8910",
-                                    Color32::WHITE,
-                                    bold(19.0),
-                                );
+                                crate::theme::logo_badge(ui, 44.0);
                                 ui.vertical(|ui| {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 8.0;
@@ -1348,7 +1338,7 @@ impl App {
                 ui.set_width(520.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    icon_badge(ui, 36.0, 9.0, ACCENT, None, "8910", Color32::WHITE, bold(17.0));
+                    crate::theme::logo_badge(ui, 36.0);
                     ui.vertical(|ui| {
                         ui.add_space(1.0);
                         ui.label(
@@ -2099,7 +2089,7 @@ impl App {
                 ui.set_width(460.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    icon_badge(ui, 36.0, 9.0, ACCENT, None, "8910", Color32::WHITE, bold(17.0));
+                    crate::theme::logo_badge(ui, 36.0);
                     ui.vertical(|ui| {
                         ui.add_space(1.0);
                         ui.label(
@@ -2248,7 +2238,7 @@ impl App {
                 ui.set_width(460.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    icon_badge(ui, 36.0, 9.0, RED, None, "8910", Color32::WHITE, bold(17.0));
+                    crate::theme::logo_badge(ui, 36.0);
                     ui.vertical(|ui| {
                         ui.add_space(1.0);
                         ui.label(
@@ -2437,11 +2427,6 @@ impl App {
                 self.cancel_read_info();
             }
         }
-        if let Some((title, text, kind)) = self.flash.msg_box.clone() {
-            if msg_box_dialog(ctx, &title, &text, kind) {
-                self.flash.msg_box = None;
-            }
-        }
         if self.settings_open {
             self.settings_dialog(ctx);
         }
@@ -2450,6 +2435,12 @@ impl App {
         }
         if self.uninstall_open {
             self.uninstall_dialog(ctx);
+        }
+        // 消息框最后绘制，确保显示在其它弹窗之上
+        if let Some((title, text, kind)) = self.flash.msg_box.clone() {
+            if msg_box_dialog(ctx, &title, &text, kind) {
+                self.flash.msg_box = None;
+            }
         }
     }
 
@@ -2482,6 +2473,14 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         let now = now_secs();
+        // 收到重复启动通知：在主窗口内弹出主题提示（复用 msg_box_dialog，不新开系统窗口）
+        if self.dup_notice.swap(false, Ordering::SeqCst) {
+            self.flash.msg_box = Some((
+                "程序已在运行".to_string(),
+                "程序已经在运行中，不能重复打开（避免多个窗口抢占串口 / 下载口）。\n\n请使用已打开的窗口。".to_string(),
+                1,
+            ));
+        }
         self.borderless_fix(ctx);
         self.pump_events(now);
         self.poll_updates(ctx);
@@ -2524,6 +2523,7 @@ impl eframe::App for App {
 
         let mut actions = FlashActions::default();
         egui::SidePanel::left("at_col")
+            .show_separator_line(false)
             .resizable(false)
             .exact_width(left_w + 14.0)
             .frame(
@@ -2718,14 +2718,6 @@ fn install_card(
         } else {
             CARD
         })
-        .stroke(Stroke::new(
-            1.0,
-            if recommended {
-                Color32::from_rgb(0xC5, 0xCB, 0xF3)
-            } else {
-                BORDER
-            },
-        ))
         .rounding(Rounding::same(10.0))
         .inner_margin(Margin::symmetric(pad, pad))
         .show(ui, |ui| {
