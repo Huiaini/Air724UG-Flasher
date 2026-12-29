@@ -1,4 +1,4 @@
-//! AT 实时终端串口引擎：后台读线程 + 断线自动重连 + 演示模式（虚拟 Air724UG）。
+//! AT 实时终端串口引擎：后台读线程 + 断线自动重连 + 演示模式（虚拟 8910 模块）。
 use crate::ports::{
     classify_port, comports, find_user_log_port, list_serial_ports, short_error, AtPortInfo,
     PortInfo, PortKind, DEMO_DEVICE,
@@ -161,7 +161,7 @@ impl NlNorm {
 }
 
 // --------------------------------------------------------------------------- //
-// 演示模式：虚拟 Air724UG
+// 演示模式：虚拟 8910 模块（模拟型号 Air724UG 的 AT 返回）
 // --------------------------------------------------------------------------- //
 static DEMO_ABSENT_UNTIL: Mutex<f64> = Mutex::new(0.0);
 
@@ -789,7 +789,7 @@ fn run_terminal(inner: Arc<TermInner>, mut device: String, baud: u32, demo: bool
                 device: Some(device.clone()),
             });
             let extra = if demo {
-                "（演示模式 · 虚拟 Air724UG）"
+                "（演示模式 · 虚拟 8910 模块）"
             } else {
                 ""
             };

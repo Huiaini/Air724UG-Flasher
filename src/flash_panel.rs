@@ -106,7 +106,7 @@ impl FlashPanel {
         };
         p.refresh_firmware();
         p.append_log(
-            "工具已就绪：下载器（sprdflash）和 USB 驱动内嵌于程序，运行时按需临时解包、退出即清理，不写入安装目录；固件不内置，需手动加载。",
+            "工具已就绪：面向合宙展锐 8910 系列模组（Air724UG / Air720UG / Air720UH / Air722UG / Air820UG / Air795UG 等）；下载器（sprdflash）和 USB 驱动内嵌于程序，运行时按需临时解包、退出即清理，不写入安装目录；固件不内置，需手动加载与模组匹配的 .pac。",
             "dim",
         );
         if p.pac_ok {
@@ -214,7 +214,7 @@ impl FlashPanel {
         }
         if !self.pac.is_file() {
             self.msg_box = Some((
-                "Air724UG 一键刷机".to_string(),
+                crate::meta::APP_TITLE.to_string(),
                 format!(
                     "未加载固件文件。\n请点「选择固件…」手动加载 .pac 固件后再开始刷机。"
                 ),

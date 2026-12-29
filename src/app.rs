@@ -2,13 +2,13 @@
 use crate::at_engine::{now_secs, AtEvent, AtTerminal};
 use crate::at_panel::AtPanel;
 use crate::dialogs::{
-    backdrop, device_info_dialog, msg_box_dialog, quick_dialog, signing_dialog, wait_dialog,
-    QuickState,
+    backdrop, device_info_dialog, msg_box_dialog, quick_dialog, signing_dialog, support_dialog,
+    wait_dialog, QuickState,
 };
 use crate::engine::{do_install_driver, query_device_info};
 use crate::flash_panel::{FlashActions, FlashPanel};
 use crate::meta::{self, APP_TITLE};
-use crate::ports::{comports, is_at_port, start_port_watcher, PortKind};
+use crate::ports::{comports, detect_model, is_at_port, start_port_watcher, PortKind};
 use crate::settings::{load_settings, save_settings, Settings};
 use crate::theme::*;
 use crate::update::{self, UpdateInfo};
@@ -112,6 +112,8 @@ pub struct App {
     // ---- 卸载确认 ----
     uninstall_open: bool,
     uninstall_dir: Option<PathBuf>,
+    // ---- 模块支持说明弹窗 ----
+    support_intro_open: bool,
 }
 
 impl App {
@@ -203,8 +205,9 @@ impl App {
             drive_dialog_open: false,
             uninstall_open: false,
             uninstall_dir: None,
+            support_intro_open: false,
         };
-        app.at.emit_note("info", "Air724UG AT 实时终端已就绪");
+        app.at.emit_note("info", "合宙 8910 模块 AT 实时终端已就绪");
         // 最小窗口尺寸按缩放后的尺寸设置（与原版一致：900×640 × 有效系数）
         let s = app.settings.font_scale;
         let sl = if s >= 1.0 { s } else { s.max(0.93) };
@@ -597,7 +600,7 @@ impl App {
                         8.0,
                         ACCENT,
                         None,
-                        "A",
+                        "8910",
                         Color32::WHITE,
                         bold(16.0),
                     );
@@ -611,7 +614,7 @@ impl App {
                         );
                         ui.label(
                             egui::RichText::new(format!(
-                                "固件手动加载 · 下载器 · USB 驱动    |    RDA8910 / Air724UG    |    作者 {}",
+                                "合宙展锐 8910 系列通用    |    作者 {}",
                                 meta::APP_AUTHOR
                             ))
                             .font(font(FS9))
@@ -638,6 +641,22 @@ impl App {
                         };
                         if version_badge(ui, &ver_text, has_new).clicked() {
                             self.open_settings(ctx);
+                        }
+                        ui.add_space(6.0);
+                        if button(
+                            ui,
+                            "支持模块",
+                            BtnKind::Header,
+                            true,
+                            font(FS9),
+                            12.0,
+                            4.0,
+                            0.0,
+                            6.0,
+                        )
+                        .clicked()
+                        {
+                            self.support_intro_open = true;
                         }
                         ui.add_space(6.0);
                         if button(
@@ -959,7 +978,15 @@ impl App {
                     let gap = if compact_card { 6.0 } else { 10.0 };
                     let sep_w = 1.0;
                     let pill_txt = if connected { "● 已连接" } else { "○ 未连接" };
-                    let title_w = text_w(ui, "Air724UG", bold(FS13));
+                    // 连接后直接显示检测到的模组型号（识别不到时显示通用名称）
+                    let brand_txt: String = if connected {
+                        detect_model(&self.at.fw)
+                            .unwrap_or(meta::APP_BRAND)
+                            .to_string()
+                    } else {
+                        meta::APP_BRAND.to_string()
+                    };
+                    let title_w = text_w(ui, &brand_txt, bold(FS13));
                     let pill_w = text_w(ui, pill_txt, bold(FS8)) + 16.0;
                     let brand_w = (42.0 + 10.0 + title_w + 8.0 + pill_w + 4.0).max(150.0);
                     let stats_w = (avail - brand_w - 8.0).max(240.0);
@@ -978,18 +1005,27 @@ impl App {
                                     11.0,
                                     ACCENT,
                                     None,
-                                    "A",
+                                    "8910",
                                     Color32::WHITE,
                                     bold(19.0),
                                 );
                                 ui.vertical(|ui| {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 8.0;
-                                        ui.label(
-                                            egui::RichText::new("Air724UG")
-                                                .font(bold(FS13))
-                                                .color(TEXT),
-                                        );
+                                        let brand_resp = ui
+                                            .add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&brand_txt)
+                                                        .font(bold(FS13))
+                                                        .color(TEXT),
+                                                )
+                                                .sense(Sense::click()),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text("点击查看模块支持说明");
+                                        if brand_resp.clicked() {
+                                            self.support_intro_open = true;
+                                        }
                                         if connected {
                                             pill(ui, "● 已连接", GREEN_SOFT, GREEN, bold(FS8), 8.0, 2.0);
                                         } else {
@@ -1285,7 +1321,7 @@ impl App {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !busy {
             choose_portable = true;
         }
-        let target_dir = PathBuf::from(&self.install_drive).join("Air724UG");
+        let target_dir = PathBuf::from(&self.install_drive).join(update::INSTALL_DIR_NAME);
         let target_text = target_dir.display().to_string();
         let install_lines = vec![
             format!(
@@ -1312,7 +1348,7 @@ impl App {
                 ui.set_width(520.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    icon_badge(ui, 36.0, 9.0, ACCENT, None, "A", Color32::WHITE, bold(17.0));
+                    icon_badge(ui, 36.0, 9.0, ACCENT, None, "8910", Color32::WHITE, bold(17.0));
                     ui.vertical(|ui| {
                         ui.add_space(1.0);
                         ui.label(
@@ -1457,7 +1493,7 @@ impl App {
         self.install_prompt_open = false;
         self.install_launch_after = false;
         self.install_prompt_msg.clear();
-        // 记住「绿化便携」选择（仅写一个标记文件到 %LOCALAPPDATA%\Air724UG，不在 exe 目录产生任何文件）
+        // 记住「绿化便携」选择（仅写一个标记文件到 %LOCALAPPDATA%\Luat8910，不在 exe 目录产生任何文件）
         crate::settings::mark_portable_chosen();
         if !self.settings.skip_install_prompt {
             self.settings.skip_install_prompt = true;
@@ -1466,7 +1502,7 @@ impl App {
     }
 
     fn prompt_install(&mut self, ctx: &Context) {
-        let dir = PathBuf::from(&self.install_drive).join("Air724UG");
+        let dir = PathBuf::from(&self.install_drive).join(update::INSTALL_DIR_NAME);
         self.install_prompt_msg.clear();
         self.install_prompt_err = false;
         self.install_launch_after = true;
@@ -2051,7 +2087,7 @@ impl App {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !busy {
             close = true;
         }
-        let target = PathBuf::from(&self.install_drive).join("Air724UG");
+        let target = PathBuf::from(&self.install_drive).join(update::INSTALL_DIR_NAME);
         egui::Window::new("##drive_dialog")
             .title_bar(false)
             .collapsible(false)
@@ -2063,7 +2099,7 @@ impl App {
                 ui.set_width(460.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    icon_badge(ui, 36.0, 9.0, ACCENT, None, "A", Color32::WHITE, bold(17.0));
+                    icon_badge(ui, 36.0, 9.0, ACCENT, None, "8910", Color32::WHITE, bold(17.0));
                     ui.vertical(|ui| {
                         ui.add_space(1.0);
                         ui.label(
@@ -2073,9 +2109,10 @@ impl App {
                         );
                         ui.label(
                             egui::RichText::new(format!(
-                                "{} v{} · 选择要安装到的磁盘，安装位置为 <磁盘>:\\Air724UG",
+                                "{} v{} · 选择要安装到的磁盘，安装位置为 <磁盘>:\\{}",
                                 meta::APP_TITLE,
-                                meta::APP_VERSION
+                                meta::APP_VERSION,
+                                update::INSTALL_DIR_NAME
                             ))
                             .font(font(FS8))
                             .color(MUTED),
@@ -2099,8 +2136,8 @@ impl App {
                     };
                     let detail = if d.writable {
                         format!(
-                            "{} · 可用 {:.1} / {:.1} GB · 安装到 {}Air724UG",
-                            name, free_gb, total_gb, d.root
+                            "{} · 可用 {:.1} / {:.1} GB · 安装到 {}{}",
+                            name, free_gb, total_gb, d.root, update::INSTALL_DIR_NAME
                         )
                     } else {
                         format!("{} · 不可写（系统盘根目录可能需要管理员权限）", name)
@@ -2180,7 +2217,7 @@ impl App {
                     .any(|d| d.root.eq_ignore_ascii_case(&self.install_drive) && d.writable);
             if writable {
                 self.drive_dialog_open = false;
-                let dir = PathBuf::from(&self.install_drive).join("Air724UG");
+                let dir = PathBuf::from(&self.install_drive).join(update::INSTALL_DIR_NAME);
                 self.start_install(ctx, dir);
             } else {
                 self.upd_msg = "所选磁盘不可写，请选择其他磁盘或以管理员身份运行。".to_string();
@@ -2211,7 +2248,7 @@ impl App {
                 ui.set_width(460.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    icon_badge(ui, 36.0, 9.0, RED, None, "A", Color32::WHITE, bold(17.0));
+                    icon_badge(ui, 36.0, 9.0, RED, None, "8910", Color32::WHITE, bold(17.0));
                     ui.vertical(|ui| {
                         ui.add_space(1.0);
                         ui.label(
@@ -2239,9 +2276,10 @@ impl App {
                 ui.add_space(4.0);
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(
-                            "将删除整个安装目录：主程序、更新目录 update、日志 logs、settings.json，以及 firmware 目录中的全部固件文件（.pac）；并删除桌面快捷方式「Air724UG 一键刷机」。删除后不可恢复。",
-                        )
+                        egui::RichText::new(format!(
+                            "将删除整个安装目录：主程序、更新目录 update、日志 logs、settings.json，以及 firmware 目录中的全部固件文件（.pac）；并删除桌面快捷方式「{}」。删除后不可恢复。",
+                            meta::APP_TITLE
+                        ))
                         .font(font(FS8))
                         .color(SUB),
                     )
@@ -2301,7 +2339,7 @@ impl App {
         let exe = update::current_exe();
         let pid = std::process::id();
         // 助手必须从 %TEMP% 的副本运行：正在运行的 exe 无法删除自身，装在安装目录里时会导致主程序删不掉
-        let helper_copy = std::env::temp_dir().join(format!("Air724UG_uninstall_{}.exe", pid));
+        let helper_copy = std::env::temp_dir().join(format!("Luat8910_uninstall_{}.exe", pid));
         let _ = std::fs::remove_file(&helper_copy);
         let (helper, self_copy_arg) = if std::fs::copy(&exe, &helper_copy).is_ok() {
             (helper_copy.clone(), helper_copy.to_string_lossy().into_owned())
@@ -2351,13 +2389,23 @@ impl App {
             || self.settings_open
             || self.drive_dialog_open
             || self.uninstall_open
-            || self.install_prompt_open;
+            || self.install_prompt_open
+            || self.support_intro_open;
         if !any {
             return;
         }
         let bd = backdrop(ctx);
         if self.install_prompt_open {
             self.install_prompt_dialog(ctx);
+        }
+        if self.support_intro_open {
+            if support_dialog(ctx) {
+                self.support_intro_open = false;
+                if self.settings.support_intro_seen != meta::APP_VERSION {
+                    self.settings.support_intro_seen = meta::APP_VERSION.to_string();
+                    let _ = save_settings(&self.settings);
+                }
+            }
         }
         if quick_open {
             if bd.clicked() {
@@ -2443,6 +2491,21 @@ impl eframe::App for App {
             if !update::resolve_source(&self.settings.update_source).is_empty() {
                 self.start_update_check(ctx);
             }
+        }
+        // 每个版本首次启动自动展示一次「模块支持说明」（等其他弹窗 / 首次启动选择结束后再弹）
+        if !self.support_intro_open
+            && self.settings.support_intro_seen != meta::APP_VERSION
+            && !self.install_prompt_open
+            && !self.settings_open
+            && !self.drive_dialog_open
+            && !self.uninstall_open
+            && !self.quick.open
+            && !self.flash.signing_open
+            && self.flash.wait_msg.is_none()
+            && self.flash.msg_box.is_none()
+            && self.flash.info_result.is_none()
+        {
+            self.support_intro_open = true;
         }
 
         let screen = ctx.screen_rect();

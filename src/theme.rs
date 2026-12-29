@@ -408,7 +408,7 @@ pub fn pill(ui: &mut Ui, text: &str, bg: Color32, fg: Color32, font_id: FontId, 
     }
 }
 
-/// 画一个圆角方形图标块（"A" / "i" / "!" 等）。
+/// 画一个圆角方形图标块（"8910" / "i" / "!" 等）；多字符徽标过宽时自动缩小字号以适配方块。
 pub fn icon_badge(ui: &mut Ui, size: f32, radius: f32, bg: Color32, bd: Option<Color32>, glyph: &str, fg: Color32, font_id: FontId) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     if ui.is_rect_visible(rect) {
@@ -417,7 +417,13 @@ pub fn icon_badge(ui: &mut Ui, size: f32, radius: f32, bg: Color32, bd: Option<C
         if let Some(bd) = bd {
             p.rect_stroke(rect, Rounding::same(radius), Stroke::new(1.0, bd));
         }
-        let g = p.layout_no_wrap(glyph.to_string(), font_id, fg);
+        let mut g = p.layout_no_wrap(glyph.to_string(), font_id.clone(), fg);
+        let max_w = size * 0.78;
+        if g.size().x > max_w && g.size().x > 0.0 {
+            let new_sz = (font_id.size * max_w / g.size().x).max(7.0);
+            let font = FontId::new(new_sz, font_id.family.clone());
+            g = p.layout_no_wrap(glyph.to_string(), font, fg);
+        }
         let pos = rect.center() - g.size() / 2.0;
         p.galley(pos, g, fg);
     }

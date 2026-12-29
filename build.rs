@@ -107,12 +107,12 @@ fn main() {
              \x20   BEGIN\n\
              \x20     VALUE \"CompanyName\", \"晓白.JoCry\"\n\
              \x20     VALUE \"Author\", \"晓白.JoCry\"\n\
-             \x20     VALUE \"FileDescription\", \"Air724UG 一键刷机\"\n\
+             \x20     VALUE \"FileDescription\", \"合宙 8910 模块一键刷机\"\n\
              \x20     VALUE \"FileVersion\", \"{ver}\"\n\
              \x20     VALUE \"ProductVersion\", \"{ver}\"\n\
-             \x20     VALUE \"InternalName\", \"air724ug-flasher\"\n\
-             \x20     VALUE \"OriginalFilename\", \"Air724UG一键刷机.exe\"\n\
-             \x20     VALUE \"ProductName\", \"Air724UG 一键刷机\"\n\
+             \x20     VALUE \"InternalName\", \"luat8910-flasher\"\n\
+             \x20     VALUE \"OriginalFilename\", \"合宙8910模块一键刷机.exe\"\n\
+             \x20     VALUE \"ProductName\", \"合宙 8910 模块一键刷机\"\n\
              \x20     VALUE \"LegalCopyright\", \"Copyright (C) 2026 晓白.JoCry\"\n\
              \x20   END\n\
              \x20 END\n\
@@ -139,8 +139,8 @@ fn main() {
         // 避免依赖 MinGW 的 gcc / cpp。
         // windres 内部用未加引号的命令行调用预处理器，路径不能含空格，放到临时目录
         let pp_dir = std::env::temp_dir();
-        let pp_src = pp_dir.join("air724ug_rc_preproc.rs");
-        let pp_exe = pp_dir.join("air724ug_rc_preproc.exe");
+        let pp_src = pp_dir.join("luat8910_rc_preproc.rs");
+        let pp_exe = pp_dir.join("luat8910_rc_preproc.exe");
         let _ = fs::write(
             &pp_src,
             r#"use std::io::Write;

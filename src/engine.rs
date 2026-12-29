@@ -15,7 +15,13 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const DEFAULT_PAC_NAME: &str = "air724ug-v1.1.0-device.pac";
+/// 未加载固件时的占位文件名（仅用于界面显示占位路径，程序不内置任何固件）。
+pub const DEFAULT_PAC_NAME: &str = "firmware.pac";
+
+/// 刷机工作目录名（纯英文，合宙下载器对中文路径敏感）。
+pub const WORKDIR_NAME: &str = "Luat8910Flash";
+/// 旧版工作目录名，仅用于退出时清理历史残留。
+const LEGACY_WORKDIR_NAME: &str = "Air724UGFlash";
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -93,14 +99,14 @@ pub fn pick_ascii_workdir() -> Result<PathBuf, String> {
     let mut cands: Vec<PathBuf> = Vec::new();
     if let Ok(public) = std::env::var("PUBLIC") {
         if !public.is_empty() {
-            cands.push(PathBuf::from(public).join("Air724UGFlash"));
+            cands.push(PathBuf::from(public).join(WORKDIR_NAME));
         }
     }
     if cands.is_empty() {
-        cands.push(PathBuf::from(r"C:\Users\Public\Air724UGFlash"));
+        cands.push(PathBuf::from(r"C:\Users\Public").join(WORKDIR_NAME));
     }
-    cands.push(PathBuf::from(r"C:\ProgramData\Air724UGFlash"));
-    cands.push(PathBuf::from(r"C:\Air724UGFlash"));
+    cands.push(PathBuf::from(r"C:\ProgramData").join(WORKDIR_NAME));
+    cands.push(PathBuf::from(r"C:\").join(WORKDIR_NAME));
     for dir in cands {
         if !is_ascii_path(&dir) {
             continue;
@@ -115,7 +121,10 @@ pub fn pick_ascii_workdir() -> Result<PathBuf, String> {
             return Ok(dir);
         }
     }
-    Err("无法创建纯英文工作目录（C:\\Users\\Public\\Air724UGFlash）".to_string())
+    Err(format!(
+        "无法创建纯英文工作目录（C:\\Users\\Public\\{}）",
+        WORKDIR_NAME
+    ))
 }
 
 /// 把固件快照到工作目录 firmware/ 下，返回快照路径。
@@ -192,16 +201,26 @@ pub fn prepare_sprdflash(workdir: &Path) -> Result<PathBuf, String> {
 
 /// 清理刷机工作目录里临时复制/解包出来的工具与固件快照
 /// （sprdflash.exe、driver_install、firmware 快照），避免源文件残留在磁盘上被分发。
+/// 同时清理旧版 `Air724UGFlash` 工作目录里的历史残留。
 pub fn cleanup_workdir_tools() {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(public) = std::env::var("PUBLIC") {
-        if !public.is_empty() {
-            dirs.push(PathBuf::from(public).join("Air724UGFlash"));
+    let bases: Vec<PathBuf> = {
+        let mut b = Vec::new();
+        if let Ok(public) = std::env::var("PUBLIC") {
+            if !public.is_empty() {
+                b.push(PathBuf::from(public));
+            }
+        }
+        b.push(PathBuf::from(r"C:\Users\Public"));
+        b.push(PathBuf::from(r"C:\ProgramData"));
+        b.push(PathBuf::from(r"C:\"));
+        b
+    };
+    for base in &bases {
+        for name in [WORKDIR_NAME, LEGACY_WORKDIR_NAME] {
+            dirs.push(base.join(name));
         }
     }
-    dirs.push(PathBuf::from(r"C:\Users\Public\Air724UGFlash"));
-    dirs.push(PathBuf::from(r"C:\ProgramData\Air724UGFlash"));
-    dirs.push(PathBuf::from(r"C:\Air724UGFlash"));
     for d in dirs {
         if !d.is_dir() {
             continue;
@@ -210,6 +229,8 @@ pub fn cleanup_workdir_tools() {
         let _ = fs::remove_dir_all(d.join("firmware"));
         let _ = fs::remove_file(d.join("sprdflash.exe"));
         let _ = fs::remove_file(d.join(".sprdflash_sig"));
+        // 目录已空则一并删除（旧版 Air724UGFlash 残留目录彻底清掉；非空时 remove_dir 会失败并保留）
+        let _ = fs::remove_dir(&d);
     }
 }
 
@@ -362,7 +383,8 @@ pub fn pick_driver_pkg(major: u32, minor: u32) -> (&'static str, &'static str, &
 }
 
 /// 获取当前 Windows 版本（用 RtlGetVersion，不受 exe 清单兼容性影响，Win10 上不会误报 6.2）。
-/// 测试用：可设环境变量 AIR724UG_OS_OVERRIDE=6.1 或 10.0.19045 模拟其他系统版本。
+/// 测试用：可设环境变量 LUAT8910_OS_OVERRIDE=6.1 或 10.0.19045 模拟其他系统版本
+/// （兼容旧变量名 AIR724UG_OS_OVERRIDE）。
 pub fn os_info() -> OsInfo {
     let mut major = 10u32;
     let mut minor = 0u32;
@@ -377,7 +399,7 @@ pub fn os_info() -> OsInfo {
             build = info.dw_build_number;
         }
     }
-    if let Ok(v) = std::env::var("AIR724UG_OS_OVERRIDE") {
+    if let Ok(v) = std::env::var("LUAT8910_OS_OVERRIDE").or_else(|_| std::env::var("AIR724UG_OS_OVERRIDE")) {
         let parts: Vec<&str> = v.trim().split('.').collect();
         if let Some(a) = parts.first().and_then(|s| s.parse::<u32>().ok()) {
             major = a;
@@ -1246,6 +1268,14 @@ impl FlashEngine {
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
+            self.log(
+                &format!("{} v{}", crate::meta::APP_TITLE, crate::meta::APP_VERSION),
+                "dim",
+            );
+            self.log(
+                "适用平台: 合宙展锐 8910 系列模组（Air724UG / Air720UG / Air720UH / Air722UG / Air820UG / Air795UG 等）",
+                "dim",
+            );
             self.log(
                 &format!(
                     "固件: {} ({:.2} MB)  SHA256 {}...",

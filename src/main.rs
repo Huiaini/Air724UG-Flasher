@@ -234,6 +234,14 @@ fn main() {
     if let Some(i) = args.iter().position(|a| a == "--apply-update") {
         std::process::exit(update::run_apply_update(&args[i + 1..]));
     }
+    // 主程序改名助手：等待旧进程退出后把主程序改为当前名称并刷新快捷方式
+    if let Some(i) = args.iter().position(|a| a == "--rename-exe") {
+        std::process::exit(update::run_rename_exe(&args[i + 1..]));
+    }
+    // 旧安装目录迁移助手：等待旧进程退出后把 X://Air724UG 改名为 X://Luat8910 并刷新快捷方式、重新启动
+    if let Some(i) = args.iter().position(|a| a == "--migrate-install") {
+        std::process::exit(update::run_migrate_install(&args[i + 1..]));
+    }
     // 后台清理助手：延迟删除退出时仍被占用的临时数据目录
     if let Some(i) = args.iter().position(|a| a == "--cleanup-dir") {
         std::process::exit(run_cleanup_dir(&args[i + 1..]));
@@ -326,7 +334,16 @@ fn main() {
         run_headless(&args);
         return;
     }
-    // 异常崩溃（panic）时也尽量清掉本次运行的临时数据目录，避免 %TEMP% 残留 Air724UG-<版本>-<pid>
+    // 旧版安装目录迁移：若当前运行在 X://Air724UG（旧安装目录），派生迁移助手并在退出后
+    // 把目录整体改名为 X://Luat8910、统一主程序名、刷新快捷方式并从新目录重新启动。
+    // 迁移失败回退启动时会带 --skip-migrate 参数，避免反复重启。
+    if !args.iter().any(|a| a == "--skip-migrate") && update::schedule_install_migration() {
+        return;
+    }
+    // 已安装模式下若仍以旧文件名运行（例如旧版更新器替换主程序后文件名未变），
+    // 派生改名助手在本次进程退出后把主程序名统一为当前 EXE_NAME 并刷新快捷方式。
+    update::schedule_self_rename_if_needed();
+    // 异常崩溃（panic）时也尽量清掉本次运行的临时数据目录，避免 %TEMP% 残留 Luat8910-<版本>-<pid>
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         assets::cleanup_on_panic();

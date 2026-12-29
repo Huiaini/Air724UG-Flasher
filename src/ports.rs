@@ -70,16 +70,32 @@ pub fn is_download_port(p: &PortInfo) -> bool {
         .any(|k| t.contains(k))
 }
 
+/// 合宙 / 展锐 8910 系列模组常见的 USB 描述关键字（主要靠合宙 VID 0x1782 识别，文字仅作兜底）。
+const LUAT_MODEL_TOKENS: &[&str] = &[
+    "LUAT", "AIR724", "AIR 724", "AIR720", "AIR 720", "AIR722", "AIR 722", "AIR820", "AIR 820",
+    "AIR795", "AIR 795",
+];
+
 pub fn is_luat_port(p: &PortInfo) -> bool {
     if p.vid == Some(LUAT_VID) {
         return true;
     }
     let t = ptext(p);
-    ["LUAT", "AIR724", "AIR 724"].iter().any(|k| t.contains(k))
+    LUAT_MODEL_TOKENS.iter().any(|k| t.contains(k))
 }
 
 pub fn is_at_port(p: &PortInfo) -> bool {
     !is_download_port(p) && is_luat_port(p) && format!(" {}", ptext(p)).contains(" AT")
+}
+
+/// 从固件版本字符串（AT+CGMR / ATI 返回，如 AirM2M_Air724UG_V401874_LTE_AT）中识别当前连接的
+/// 合宙模组型号（仅识别本工具支持的展锐 8910 系列）；识别不到返回 None。
+pub fn detect_model(text: &str) -> Option<&'static str> {
+    let up = text.to_uppercase();
+    crate::meta::MODEL_TOKENS
+        .iter()
+        .find(|(token, _)| up.contains(token))
+        .map(|(_, name)| *name)
 }
 
 pub const LUAT_AIR_PID: u16 = 0x4e00;
@@ -188,9 +204,7 @@ pub fn classify_port(p: &PortInfo) -> PortKind {
         return PortKind::Download;
     }
     let t = at_ptext(p);
-    if p.vid == Some(LUAT_VID)
-        || ["LUAT", "AIR724", "AIR 724"].iter().any(|k| t.contains(k))
-    {
+    if p.vid == Some(LUAT_VID) || LUAT_MODEL_TOKENS.iter().any(|k| t.contains(k)) {
         return if format!(" {}", t).contains(" AT") {
             PortKind::At
         } else {
@@ -211,7 +225,7 @@ pub fn friendly_label(device: &str, kind: PortKind, desc: &str) -> String {
         PortKind::At => format!("{} · AT 口{}", device, suffix),
         PortKind::Luat => format!("{} · Luat 串口{}", device, suffix),
         PortKind::Download => format!("{} · 下载口{}", device, suffix),
-        PortKind::Demo => format!("{} · 虚拟 Air724UG（演示）", device),
+        PortKind::Demo => format!("{} · 虚拟 8910 模块（演示）", device),
         PortKind::Other => format!("{} · {}", device, if desc.is_empty() { "串口" } else { desc }),
     }
 }
@@ -256,7 +270,7 @@ pub fn list_serial_ports_from(ports: &[PortInfo], include_demo: bool) -> Vec<AtP
     if include_demo {
         out.push(AtPortInfo {
             device: DEMO_DEVICE.to_string(),
-            description: "虚拟 Air724UG".to_string(),
+            description: "虚拟 8910 模块".to_string(),
             hwid: String::new(),
             vid: None,
             pid: None,

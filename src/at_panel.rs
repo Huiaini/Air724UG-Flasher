@@ -21,8 +21,8 @@ pub const EOLS: [(&str, &str); 4] = [
     ("LF  \\n", "\n"),
     ("无换行", ""),
 ];
-/// 快捷指令（全部取自合宙官方《上海合宙 Cat.1 模组(展锐 8910 平台系列) AT 命令手册》，适用于 Air724UG）：
-/// 已剔除 Air724UG（4G Cat.1 纯 LTE 模组）用不上的 2G/GSM 指令（如 AT+CREG?）与 2G PDP 指令（AT+CGDCONT?）。
+/// 快捷指令（全部取自合宙官方《上海合宙 Cat.1 模组(展锐 8910 平台系列) AT 命令手册》，适用于展锐 8910 系列模组）：
+/// 已剔除 4G Cat.1 纯 LTE 模组（如 Air724UG）用不上的 2G/GSM 指令（如 AT+CREG?）与 2G PDP 指令（AT+CGDCONT?）。
 pub struct QuickCmd {
     pub cmd: &'static str,
     /// 单元格第二行：一句话说明（含关键返回/取值）
@@ -104,7 +104,7 @@ pub const QUICK_CMDS: [QuickCmd; 18] = [
         brief: "LTE 注册：0,1 本地 / 0,5 漫游",
         detail: "查询 E-UTRAN(LTE) 网络注册状态：+CEREG: <n>,<stat>[,\"<tac>\",\"<ci>\",<AcT>]；stat 1 本地已注册、5 漫游、2 搜索中、3 被拒、0 未注册。",
         sample: "+CEREG: 0,1\nOK",
-        tip: "Air724UG 是 4G Cat.1 纯 LTE 模组，驻网看 CEREG 即可",
+        tip: "展锐 8910 系列（如 Air724UG）是 4G Cat.1 纯 LTE 模组，驻网看 CEREG 即可",
     },
     QuickCmd {
         cmd: "AT+CGATT?",
@@ -1741,7 +1741,7 @@ impl AtPanel {
             Ok(mut fh) => {
                 if is_new {
                     let header = format!(
-                        "===== Air724UG AT 实时终端 · {} =====\r\n",
+                        "===== 合宙 8910 模块 AT 实时终端 · {} =====\r\n",
                         chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
                     );
                     let _ = fh.write_all(header.as_bytes());

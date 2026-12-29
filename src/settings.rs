@@ -30,6 +30,9 @@ pub struct Settings {
     /// 手动选择的固件路径（「选择固件…」后记住；留空则自动从固件目录加载）
     #[serde(default)]
     pub firmware_path: String,
+    /// 已自动展示过「模块支持说明」的版本号（每个版本首次启动展示一次）
+    #[serde(default)]
+    pub support_intro_seen: String,
 }
 
 fn default_w() -> i32 {
@@ -55,6 +58,7 @@ impl Default for Settings {
             update_source: String::new(),
             skip_install_prompt: false,
             firmware_path: String::new(),
+            support_intro_seen: String::new(),
         }
     }
 }
@@ -76,6 +80,7 @@ impl Settings {
         };
         self.update_source = self.update_source.trim().to_string();
         self.firmware_path = self.firmware_path.trim().to_string();
+        self.support_intro_seen = self.support_intro_seen.trim().to_string();
         self
     }
 }
@@ -89,8 +94,8 @@ pub fn app_dir() -> PathBuf {
 }
 
 /// 运行数据目录：
-/// - 安装版：主程序所在的安装目录（X://Air724UG），settings.json / firmware / logs 都在这里持久保存；
-/// - 绿化便携版：本次运行的临时目录 `%TEMP%\Air724UG-<版本>-<pid>`（随程序退出整体清理），
+/// - 安装版：主程序所在的安装目录（X://Luat8910，旧版安装目录 X://Air724UG 同样兼容），settings.json / firmware / logs 都在这里持久保存；
+/// - 绿化便携版：本次运行的临时目录 `%TEMP%\Luat8910-<版本>-<pid>`（随程序退出整体清理），
 ///   不会在 exe 所在目录留下 settings.json / firmware / logs 等任何文件。
 pub fn data_dir() -> PathBuf {
     if crate::update::is_installed() {
@@ -106,8 +111,21 @@ pub fn logs_dir() -> PathBuf {
 }
 
 /// 绿化便携版「已选择过不安装」标记文件路径（仅记录首次启动的选择，避免每次启动重复询问）。
-/// 放在 %LOCALAPPDATA%\Air724UG\portable.flag，不在 exe 目录产生任何文件。
+/// 放在 %LOCALAPPDATA%\Luat8910\portable.flag，不在 exe 目录产生任何文件。
 pub fn portable_marker_path() -> Option<PathBuf> {
+    let base = std::env::var("LOCALAPPDATA")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("APPDATA").ok().filter(|s| !s.is_empty()))?;
+    Some(
+        PathBuf::from(base)
+            .join(crate::assets::LOCAL_DIR)
+            .join("portable.flag"),
+    )
+}
+
+/// 旧版（Air724UG 命名时期）的便携标记路径，仅用于兼容读取。
+fn legacy_portable_marker_path() -> Option<PathBuf> {
     let base = std::env::var("LOCALAPPDATA")
         .ok()
         .filter(|s| !s.is_empty())
@@ -117,6 +135,7 @@ pub fn portable_marker_path() -> Option<PathBuf> {
 
 pub fn portable_chosen() -> bool {
     portable_marker_path().map(|p| p.is_file()).unwrap_or(false)
+        || legacy_portable_marker_path().map(|p| p.is_file()).unwrap_or(false)
 }
 
 pub fn mark_portable_chosen() {
@@ -132,6 +151,12 @@ pub fn settings_paths() -> Vec<PathBuf> {
     let mut out = vec![data_dir().join("settings.json")];
     if let Ok(appdata) = std::env::var("APPDATA") {
         if !appdata.is_empty() {
+            out.push(
+                PathBuf::from(&appdata)
+                    .join(crate::assets::LOCAL_DIR)
+                    .join("settings.json"),
+            );
+            // 兼容旧版（Air724UG 命名时期）留在 %APPDATA%\Air724UG 下的设置
             out.push(PathBuf::from(appdata).join("Air724UG").join("settings.json"));
         }
     }

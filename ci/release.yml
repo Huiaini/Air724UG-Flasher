@@ -51,27 +51,33 @@ jobs:
         run: |
           $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $asset = "dist/Air724UG-Flasher-v$ver.exe"
-          Copy-Item target/release/air724ug-flasher.exe $asset
+          $asset = "dist/Luat8910-Flasher-v$ver.exe"
+          $legacy = "dist/Air724UG-Flasher-v$ver.exe"
+          Copy-Item target/release/luat8910-flasher.exe $asset
+          # 兼容旧资产名：仍在使用旧版自动更新的客户端会查找 Air724UG-Flasher-v<版本>.exe
+          Copy-Item $asset $legacy
           $hash = (Get-FileHash $asset -Algorithm SHA256).Hash.ToLower()
-          "$hash  Air724UG-Flasher-v$ver.exe" | Out-File -Encoding ascii dist/SHA256SUMS.txt
+          @("$hash  Luat8910-Flasher-v$ver.exe", "$hash  Air724UG-Flasher-v$ver.exe") | Out-File -Encoding ascii dist/SHA256SUMS.txt
           "ASSET=$asset" | Out-File -Append -Encoding ascii $env:GITHUB_ENV
+          "LEGACY=$legacy" | Out-File -Append -Encoding ascii $env:GITHUB_ENV
           "VER=$ver" | Out-File -Append -Encoding ascii $env:GITHUB_ENV
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Air724UG-Flasher-v${{ env.VER }}
+          name: Luat8910-Flasher-v${{ env.VER }}
           path: |
             ${{ env.ASSET }}
+            ${{ env.LEGACY }}
             dist/SHA256SUMS.txt
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          name: Air724UG 一键刷机 v${{ env.VER }}
+          name: 合宙 8910 模块一键刷机 v${{ env.VER }}
           generate_release_notes: true
           files: |
             ${{ env.ASSET }}
+            ${{ env.LEGACY }}
             dist/SHA256SUMS.txt

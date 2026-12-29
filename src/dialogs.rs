@@ -955,3 +955,163 @@ pub fn msg_box_dialog(ctx: &egui::Context, title: &str, text: &str, kind: u8) ->
         });
     close
 }
+
+// --------------------------------------------------------------------------- //
+// 模块支持说明弹窗（合宙展锐 8910 系列通用版）
+// --------------------------------------------------------------------------- //
+fn support_section(ui: &mut Ui, title: &str) {
+    ui.label(egui::RichText::new(title).font(bold(FS9)).color(TEXT));
+    ui.add_space(4.0);
+}
+
+fn support_bullet(ui: &mut Ui, text: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(egui::RichText::new("·").font(bold(FS9)).color(ACCENT));
+        ui.add(
+            egui::Label::new(egui::RichText::new(text).font(font(FS9)).color(SUB)).wrap(),
+        );
+    });
+    ui.add_space(3.0);
+}
+
+/// 「模块支持说明」弹窗：介绍支持的合宙展锐 8910 系列模组、支持条件与暂不支持的平台。
+/// 返回 true 表示用户关闭（点 × / 知道了 / Esc / Enter）。
+pub fn support_dialog(ctx: &egui::Context) -> bool {
+    let mut close = false;
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter)) {
+        close = true;
+    }
+    egui::Window::new("##support_dialog")
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .order(Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .frame(dialog_frame())
+        .show(ctx, |ui| {
+            ui.set_width(520.0);
+            let screen_h = ctx.screen_rect().height();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                icon_badge(ui, 34.0, 9.0, ACCENT, None, "8910", Color32::WHITE, bold(FS11));
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(
+                            egui::RichText::new("模块支持说明")
+                                .font(bold(FS11))
+                                .color(TEXT),
+                        );
+                        pill(
+                            ui,
+                            "展锐 8910 系列通用",
+                            ACCENT_SOFT,
+                            ACCENT,
+                            bold(FS8),
+                            8.0,
+                            2.0,
+                        );
+                    });
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} v{} · 作者 {}",
+                            crate::meta::APP_TITLE,
+                            crate::meta::APP_VERSION,
+                            crate::meta::APP_AUTHOR
+                        ))
+                        .font(font(FS8))
+                        .color(MUTED),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if close_x(ui) {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            let footer_h = 86.0;
+            let max_h = (screen_h - 190.0 - footer_h + 70.0).max(160.0);
+            egui::ScrollArea::vertical()
+                .max_height(max_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.set_width(504.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "面向合宙（Luat）展锐 8910 平台模组，不限定单一型号：使用与型号匹配的 .pac 固件即可自动识别 AT 口与下载口完成刷机。",
+                            )
+                            .font(font(FS9))
+                            .color(TEXT),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(7.0);
+                    support_section(ui, "支持的模组型号（展锐 8910 平台）");
+                    for (model, desc) in crate::meta::SUPPORTED_MODELS {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            pill(ui, model, ACCENT_SOFT, ACCENT, bold(FS8), 8.0, 2.0);
+                            ui.label(egui::RichText::new(*desc).font(font(FS9)).color(SUB));
+                        });
+                        ui.add_space(2.0);
+                    }
+                    ui.add_space(4.0);
+                    support_section(ui, "支持条件");
+                    for line in [
+                        "模组为展锐 8910 平台，运行 LuatOS / 合宙 AT 固件",
+                        "AT 口发送 AT*DOWNLOAD=1 后能进入下载模式（设备管理器出现 SPRD U2S Diag 下载口）",
+                        "使用与模组型号匹配的 .pac 固件（本工具不内置固件，需自行准备并手动加载）",
+                    ] {
+                        support_bullet(ui, line);
+                    }
+                    ui.add_space(4.0);
+                    support_section(ui, "暂不支持的平台");
+                    for (platform, models) in crate::meta::UNSUPPORTED_PLATFORMS {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            pill(ui, platform, FIELD_BG, SUB, bold(FS8), 8.0, 2.0);
+                            ui.label(egui::RichText::new(*models).font(font(FS9)).color(MUTED));
+                        });
+                        ui.add_space(2.0);
+                    }
+                });
+            ui.add_space(6.0);
+            hline(ui, LINE);
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "刷机有风险：请确认固件与模组型号匹配、供电稳定，损失由使用者自行承担。",
+                            )
+                            .font(font(FS8))
+                            .color(MUTED),
+                        )
+                        .wrap(),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(
+                        ui,
+                        "知道了",
+                        BtnKind::Primary,
+                        true,
+                        bold(FS9),
+                        18.0,
+                        5.0,
+                        0.0,
+                        7.0,
+                    )
+                    .clicked()
+                    {
+                        close = true;
+                    }
+                });
+            });
+        });
+    close
+}

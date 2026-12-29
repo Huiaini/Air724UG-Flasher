@@ -3,16 +3,18 @@
 //! - 更新清单（manifest.json）格式：
 //!   ```json
 //!   {
-//!     "stable": { "version": "1.3.1", "url": "Air724UG-1.3.1.exe", "sha256": "…", "notes": "更新说明" },
-//!     "beta":   { "version": "1.4.0-beta.1", "url": "https://…/Air724UG-1.4.0-beta.1.exe", "sha256": "…", "notes": "…" }
+//!     "stable": { "version": "1.3.1", "url": "Luat8910-1.3.1.exe", "sha256": "…", "notes": "更新说明" },
+//!     "beta":   { "version": "1.4.0-beta.1", "url": "https://…/Luat8910-1.4.0-beta.1.exe", "sha256": "…", "notes": "…" }
 //!   }
 //!   ```
 //!   也兼容单通道扁平写法（顶层直接写 version / url / sha256 / notes）。
 //!   更新源支持 http(s):// 地址、本地 manifest.json 路径，留空时自动查找
-//!   `程序目录\update\manifest.json` 与 `D:\Air724UG\update\manifest.json`。
+//!   `程序目录\update\manifest.json` 与 `D:\Luat8910\update\manifest.json`。
 //! - 更新替换：下载并校验后，以 `--apply-update` 启动新版本自身作为替换器，
 //!   等待旧进程退出 → 改名替换主程序 → 重新启动；不依赖 cmd 脚本，路径含中文/空格均安全。
-use crate::meta::{APP_VERSION, EXE_NAME};
+//! - 兼容旧版命名（Air724UG）：旧资产名 `Air724UG-Flasher-v*.exe`、旧安装目录 `X:\Air724UG`、
+//!   旧主程序名 `Air724UG一键刷机.exe`、旧快捷方式「Air724UG 一键刷机」均可平滑升级到新名称。
+use crate::meta::{APP_TITLE, APP_VERSION, EXE_NAME};
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -25,6 +27,17 @@ use std::time::Duration;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+/// 新安装目录名：`<盘>:\Luat8910`。
+pub const INSTALL_DIR_NAME: &str = "Luat8910";
+/// 旧版安装目录名：`<盘>:\Air724UG`（升级后继续兼容识别）。
+pub const LEGACY_INSTALL_DIR_NAME: &str = "Air724UG";
+/// 发布资产前缀（新版）：`Luat8910-Flasher-v<版本>.exe`。
+pub const ASSET_PREFIX: &str = "Luat8910-Flasher";
+/// 旧版发布资产前缀（兼容老版本自动更新）：`Air724UG-Flasher-v<版本>.exe`。
+pub const LEGACY_ASSET_PREFIX: &str = "Air724UG-Flasher";
+/// 旧版软件标题 / 桌面快捷方式名，用于升级时清理旧快捷方式。
+pub const LEGACY_APP_TITLE: &str = "Air724UG 一键刷机";
 
 // ------------------------------------------------------------------ 运行模式 / 安装
 
@@ -124,25 +137,26 @@ pub fn fixed_drives(check_write: bool) -> Vec<DriveInfo> {
             String::new()
         };
         let writable = if check_write {
-            let probe = format!("{}Air724UG_probe_{}", root, std::process::id());
+            let probe = format!("{}Luat8910_probe_{}", root, std::process::id());
             match fs::create_dir(&probe) {
                 Ok(_) => {
                     let _ = fs::remove_dir(&probe);
                     true
                 }
                 Err(_) => {
-                    let dir = PathBuf::from(&root).join("Air724UG");
-                    if dir.is_dir() {
-                        let t = dir.join(".wtest");
-                        if fs::write(&t, b"ok").is_ok() {
-                            let _ = fs::remove_file(&t);
-                            true
-                        } else {
-                            false
+                    let mut ok = false;
+                    for dir_name in [INSTALL_DIR_NAME, LEGACY_INSTALL_DIR_NAME] {
+                        let dir = PathBuf::from(&root).join(dir_name);
+                        if dir.is_dir() {
+                            let t = dir.join(".wtest");
+                            if fs::write(&t, b"ok").is_ok() {
+                                let _ = fs::remove_file(&t);
+                                ok = true;
+                                break;
+                            }
                         }
-                    } else {
-                        false
                     }
+                    ok
                 }
             }
         } else {
@@ -170,12 +184,13 @@ pub fn default_install_drive() -> String {
     pick.map(|d| d.root.clone()).unwrap_or_else(|| "D://".to_string())
 }
 
-/// 默认安装目录（未安装时的建议值，如 D:/Air724UG）。
+/// 默认安装目录（未安装时的建议值，如 D:/Luat8910）。
 pub fn default_install_dir() -> PathBuf {
-    PathBuf::from(default_install_drive()).join("Air724UG")
+    PathBuf::from(default_install_drive()).join(INSTALL_DIR_NAME)
 }
 
-/// 是否以「已安装」模式运行：exe 位于任意磁盘的 X:/Air724UG 目录，或同目录存在安装标记文件。
+/// 是否以「已安装」模式运行：exe 位于任意磁盘的 X:/Luat8910（或旧版 X:/Air724UG）目录，
+/// 或同目录存在安装标记文件。
 pub fn is_installed() -> bool {
     let cur = current_exe();
     let Some(dir) = cur.parent() else {
@@ -186,7 +201,10 @@ pub fn is_installed() -> bool {
     }
     let name_ok = dir
         .file_name()
-        .map(|n| n.to_string_lossy().eq_ignore_ascii_case("Air724UG"))
+        .map(|n| {
+            let n = n.to_string_lossy();
+            n.eq_ignore_ascii_case(INSTALL_DIR_NAME) || n.eq_ignore_ascii_case(LEGACY_INSTALL_DIR_NAME)
+        })
         .unwrap_or(false);
     let at_drive_root = dir.parent().map(|p| p.parent().is_none()).unwrap_or(false);
     name_ok && at_drive_root
@@ -206,7 +224,7 @@ pub fn installed_exe() -> PathBuf {
     install_dir().join(EXE_NAME)
 }
 
-/// 安装到指定目录（一般为 X:/Air724UG），并创建桌面快捷方式。
+/// 安装到指定目录（一般为 X:/Luat8910），并创建桌面快捷方式。
 /// 已在目标目录运行时只刷新标记与快捷方式。
 pub fn install_to(dir: &Path) -> Result<PathBuf, String> {
     if dir.as_os_str().is_empty() {
@@ -224,7 +242,7 @@ pub fn install_to(dir: &Path) -> Result<PathBuf, String> {
     let cur = current_exe();
     let dst = dir.join(EXE_NAME);
     if norm(&cur) != norm(&dst) {
-        let tmp = dir.join("Air724UG.installing.tmp");
+        let tmp = dir.join("Luat8910.installing.tmp");
         let _ = fs::remove_file(&tmp);
         fs::copy(&cur, &tmp)
             .map_err(|e| format!("复制主程序失败：{}（请确认该磁盘可写）", e))?;
@@ -247,6 +265,7 @@ pub fn install_to(dir: &Path) -> Result<PathBuf, String> {
     let _ = fs::create_dir_all(&fw);
     crate::firmware::ensure_readme(&fw);
     create_desktop_shortcut(&dst)?;
+    remove_legacy_shortcut(&dst);
     Ok(dst)
 }
 
@@ -277,53 +296,91 @@ pub fn pid_alive(pid: u32) -> bool {
     }
 }
 
-/// 删除指向本安装目录的桌面快捷方式（仅当 .lnk 内容里包含本安装目录路径时才删，避免误删其他位置的快捷方式）。
-fn remove_shortcut_for(dir: &Path) {
+/// 当前用户桌面（CSIDL_DESKTOPDIRECTORY）+ 公共桌面（CSIDL_COMMON_DESKTOPDIRECTORY）。
+fn desktop_dirs() -> Vec<PathBuf> {
     #[link(name = "shell32")]
     extern "system" {
         fn SHGetFolderPathW(hwnd: isize, csidl: i32, token: isize, flags: u32, path: *mut u16) -> i32;
     }
-    fn folder(csidl: i32) -> Option<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for csidl in [0x0010i32, 0x0019i32] {
         let mut buf = [0u16; 260];
         let hr = unsafe { SHGetFolderPathW(0, csidl, 0, 0, buf.as_mut_ptr()) };
         if hr != 0 {
-            return None;
+            continue;
         }
         let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         if n == 0 {
-            return None;
+            continue;
         }
-        Some(PathBuf::from(String::from_utf16_lossy(&buf[..n])))
+        out.push(PathBuf::from(String::from_utf16_lossy(&buf[..n])));
     }
-    let norm = dir.to_string_lossy().replace('/', "\\");
-    let norm = norm.trim_end_matches('\\');
-    if norm.is_empty() {
-        return;
+    out
+}
+
+/// `.lnk` 文件内容是否包含指定目录路径（UTF-16 与 ASCII 两种存储形式都检查）。
+fn lnk_contains_dir(data: &[u8], dir: &Path) -> bool {
+    let norm_s = dir.to_string_lossy().replace('/', "\\");
+    let norm_s = norm_s.trim_end_matches('\\');
+    if norm_s.is_empty() {
+        return false;
     }
-    let needle16: Vec<u8> = norm.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-    let ascii_only = norm.is_ascii();
-    let needle8 = norm.as_bytes();
-    let lnk_name = format!("{}.lnk", crate::meta::APP_TITLE);
-    // 当前用户桌面（CSIDL_DESKTOPDIRECTORY）+ 公共桌面（CSIDL_COMMON_DESKTOPDIRECTORY）
-    for csidl in [0x0010i32, 0x0019i32] {
-        let Some(d) = folder(csidl) else { continue };
+    let needle16: Vec<u8> = norm_s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    let hit16 = !needle16.is_empty()
+        && data.windows(needle16.len()).any(|w| w == needle16.as_slice());
+    let hit8 = norm_s.is_ascii()
+        && data.windows(norm_s.len()).any(|w| w == norm_s.as_bytes());
+    hit16 || hit8
+}
+
+/// 删除指定标题、且指向本安装目录的桌面快捷方式（仅当 .lnk 内容里包含本安装目录路径时才删，避免误删其他位置的快捷方式）。
+fn remove_shortcut_named(dir: &Path, title: &str) {
+    let lnk_name = format!("{}.lnk", title);
+    for d in desktop_dirs() {
         let lnk = d.join(&lnk_name);
         let Ok(data) = fs::read(&lnk) else { continue };
-        let hit16 = !needle16.is_empty()
-            && data.windows(needle16.len()).any(|w| w == needle16.as_slice());
-        let hit8 = ascii_only
-            && !needle8.is_empty()
-            && data.windows(needle8.len()).any(|w| w == needle8);
-        if hit16 || hit8 {
+        if lnk_contains_dir(&data, dir) {
             let _ = fs::remove_file(&lnk);
         }
     }
+}
+
+/// 删除桌面上所有指向指定目录的快捷方式（不限快捷方式名称；用于旧安装目录迁移后清理旧快捷方式）。
+fn remove_shortcuts_pointing_to(dir: &Path) {
+    for d in desktop_dirs() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p
+                .extension()
+                .map(|x| x.to_string_lossy().eq_ignore_ascii_case("lnk"))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Ok(data) = fs::read(&p) else { continue };
+            if lnk_contains_dir(&data, dir) {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+/// 删除指向本安装目录的桌面快捷方式（当前名称）。
+fn remove_shortcut_for(dir: &Path) {
+    remove_shortcut_named(dir, APP_TITLE);
+}
+
+/// 删除旧版命名（「Air724UG 一键刷机」）指向本安装目录的桌面快捷方式，升级/更名后避免留下失效快捷方式。
+pub fn remove_legacy_shortcut(dir: &Path) {
+    remove_shortcut_named(dir, LEGACY_APP_TITLE);
 }
 
 /// 卸载清理：删除桌面快捷方式（指向本目录的）与整个安装目录
 /// （主程序、.installed、settings.json、logs、update、firmware 里的固件等全部删除，不做保留）。
 pub fn uninstall_cleanup(dir: &Path) -> Result<(), String> {
     remove_shortcut_for(dir);
+    remove_legacy_shortcut(dir);
     if !dir.is_dir() {
         return Ok(());
     }
@@ -371,8 +428,8 @@ pub fn create_desktop_shortcut(target: &Path) -> Result<PathBuf, String> {
         APP_VERSION,
         crate::meta::APP_AUTHOR
     );
-    let lnk_name = format!("{}.lnk", crate::meta::APP_TITLE);
-    let out_file = std::env::temp_dir().join(format!("air724ug_lnk_{}.txt", std::process::id()));
+    let lnk_name = format!("{}.lnk", APP_TITLE);
+    let out_file = std::env::temp_dir().join(format!("luat8910_lnk_{}.txt", std::process::id()));
     let _ = fs::remove_file(&out_file);
     let script = format!(
         "$ErrorActionPreference='Stop'; $ws=New-Object -ComObject WScript.Shell; $desk=[Environment]::GetFolderPath('Desktop'); $lnk=Join-Path $desk '{lnk}'; $s=$ws.CreateShortcut($lnk); $s.TargetPath='{t}'; $s.WorkingDirectory='{w}'; $s.IconLocation='{t},0'; $s.Description='{d}'; $s.Save(); if(-not (Test-Path -LiteralPath $lnk)){{ throw '快捷方式文件未生成' }}; [IO.File]::WriteAllText('{o}', $lnk, (New-Object Text.UTF8Encoding($false)))",
@@ -619,7 +676,7 @@ fn resolve_entry_url(manifest_src: &str, raw: &str, version: &str) -> String {
     let is_http = manifest_src.starts_with("http://") || manifest_src.starts_with("https://");
     if raw.is_empty() {
         if is_http {
-            return join_url(manifest_src, &format!("Air724UG-{}.exe", version));
+            return join_url(manifest_src, &format!("Luat8910-{}.exe", version));
         }
         let dir = Path::new(manifest_src)
             .parent()
@@ -868,34 +925,8 @@ fn parse_github_releases(
         .and_then(|x| x.as_array())
         .cloned()
         .unwrap_or_default();
-    let want_name = format!("air724ug-flasher-v{}.exe", ver).to_ascii_lowercase();
-    let pick = assets
-        .iter()
-        .find(|a| {
-            a.get("name")
-                .and_then(|x| x.as_str())
-                .map(|n| n.eq_ignore_ascii_case(&want_name))
-                .unwrap_or(false)
-        })
-        .or_else(|| {
-            assets.iter().find(|a| {
-                let n = a
-                    .get("name")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                n.ends_with(".exe") && n.contains("air724")
-            })
-        })
-        .or_else(|| {
-            assets.iter().find(|a| {
-                a.get("name")
-                    .and_then(|x| x.as_str())
-                    .map(|n| n.to_ascii_lowercase().ends_with(".exe"))
-                    .unwrap_or(false)
-            })
-        });
-    let asset = pick.ok_or_else(|| format!("v{} 的 GitHub Release 中没有找到可下载的 .exe 文件", ver))?;
+    let asset = pick_exe_asset(&assets, &ver)
+        .ok_or_else(|| format!("v{} 的 GitHub Release 中没有找到可下载的 .exe 文件", ver))?;
     let url = asset
         .get("browser_download_url")
         .and_then(|x| x.as_str())
@@ -1155,9 +1186,38 @@ fn atom_pick(xml: &str, channel: &str) -> Result<Option<(String, String, String)
     Ok(best)
 }
 
+fn asset_name_of(a: &serde_json::Value) -> String {
+    a.get("name")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// 在 Release 资产列表里挑选主程序 exe：
+/// 优先新资产名 `Luat8910-Flasher-v<版本>.exe`，其次旧资产名 `Air724UG-Flasher-v<版本>.exe`（兼容旧 Release），
+/// 再次名称含 luat8910 / air724 的 exe，最后任意 .exe。
+fn pick_exe_asset<'a>(
+    assets: &'a [serde_json::Value],
+    ver: &str,
+) -> Option<&'a serde_json::Value> {
+    let new_name = format!("{}-v{}.exe", ASSET_PREFIX, ver).to_ascii_lowercase();
+    let old_name = format!("{}-v{}.exe", LEGACY_ASSET_PREFIX, ver).to_ascii_lowercase();
+    assets
+        .iter()
+        .find(|a| asset_name_of(a) == new_name)
+        .or_else(|| assets.iter().find(|a| asset_name_of(a) == old_name))
+        .or_else(|| {
+            assets.iter().find(|a| {
+                let n = asset_name_of(a);
+                n.ends_with(".exe") && (n.contains("luat8910") || n.contains("air724"))
+            })
+        })
+        .or_else(|| assets.iter().find(|a| asset_name_of(a).ends_with(".exe")))
+}
+
 /// 解析 Releases 的 Atom 订阅源（API 受限时的备用通道）。
-/// 资产地址按仓库发布约定拼接：`releases/download/<tag>/Air724UG-Flasher-v<版本>.exe`，
-/// SHA-256 从同标签下的 `SHA256SUMS.txt` 读取。
+/// 资产地址按仓库发布约定拼接：`releases/download/<tag>/Luat8910-Flasher-v<版本>.exe`
+/// （兼容旧资产名 `Air724UG-Flasher-v<版本>.exe`），SHA-256 从同标签下的 `SHA256SUMS.txt` 读取。
 fn parse_github_atom(
     xml: &str,
     channel: &str,
@@ -1170,22 +1230,28 @@ fn parse_github_atom(
     if !is_newer(&ver, current) {
         return Ok(None);
     }
-    let asset_name = format!("Air724UG-Flasher-v{}.exe", ver);
-    let url = format!(
-        "https://github.com/{}/releases/download/{}/{}",
-        repo, tag, asset_name
-    );
-    let mut sha256 = String::new();
+    let new_asset = format!("{}-v{}.exe", ASSET_PREFIX, ver);
+    let old_asset = format!("{}-v{}.exe", LEGACY_ASSET_PREFIX, ver);
     let sums_url = format!(
         "https://github.com/{}/releases/download/{}/SHA256SUMS.txt",
         repo, tag
     );
-    if let Ok(b) = read_url_bytes(&sums_url, 256 * 1024) {
-        let text = String::from_utf8_lossy(&b);
-        if let Some(h) = parse_sha256sums(&text, &asset_name) {
+    let sums_text = read_url_bytes(&sums_url, 256 * 1024)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    let mut asset_name = new_asset.clone();
+    let mut sha256 = String::new();
+    for cand in [&new_asset, &old_asset] {
+        if let Some(h) = parse_sha256sums(&sums_text, cand) {
+            asset_name = cand.clone();
             sha256 = h;
+            break;
         }
     }
+    let url = format!(
+        "https://github.com/{}/releases/download/{}/{}",
+        repo, tag, asset_name
+    );
     Ok(Some(UpdateInfo {
         version: ver,
         url,
@@ -1211,14 +1277,14 @@ pub fn check(source: &str, channel: &str) -> Result<Option<UpdateInfo>, String> 
 
 // ------------------------------------------------------------------ 下载
 
-/// 下载更新包到 `dir\Air724UG.new.exe`，校验 PE 头与 SHA256（清单提供时）。
+/// 下载更新包到 `dir\Luat8910.new.exe`，校验 PE 头与 SHA256（清单提供时）。
 pub fn download_to(
     info: &UpdateInfo,
     dir: &Path,
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|e| format!("无法创建暂存目录 {}：{}", dir.display(), e))?;
-    let dst = dir.join("Air724UG.new.exe");
+    let dst = dir.join("Luat8910.new.exe");
     let _ = fs::remove_file(&dst);
 
     if let Some(p) = local_path_of(&info.url) {
@@ -1362,7 +1428,7 @@ pub fn run_apply_update(args: &[String]) -> i32 {
         target
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Air724UG.exe".to_string())
+            .unwrap_or_else(|| "Luat8910.exe".to_string())
     );
     let old = target.with_file_name(old_name);
     let mut ok = false;
@@ -1386,14 +1452,410 @@ pub fn run_apply_update(args: &[String]) -> i32 {
     if let Some(dir) = staging.parent() {
         let _ = fs::remove_dir(dir);
     }
+    // 主程序改名（例如从旧版 Air724UG一键刷机.exe 升级到 合宙8910模块一键刷机.exe）
+    let final_target = normalize_exe_name(&target);
     if relaunch {
-        let mut cmd = Command::new(&target);
-        if let Some(dir) = target.parent() {
+        let mut cmd = Command::new(&final_target);
+        if let Some(dir) = final_target.parent() {
             cmd.current_dir(dir);
         }
         let _ = cmd.spawn();
     }
     0
+}
+
+/// 若 `exe` 所在目录是安装目录且文件名不是当前 `EXE_NAME`，把文件改名为 `EXE_NAME`，
+/// 并刷新桌面快捷方式、清理旧版快捷方式；返回最终路径（改名失败时返回原路径）。
+fn normalize_exe_name(exe: &Path) -> PathBuf {
+    let Some(dir) = exe.parent() else {
+        return exe.to_path_buf();
+    };
+    let installed_here = dir.join(INSTALL_MARKER).is_file()
+        || dir
+            .file_name()
+            .map(|n| {
+                let n = n.to_string_lossy();
+                n.eq_ignore_ascii_case(INSTALL_DIR_NAME)
+                    || n.eq_ignore_ascii_case(LEGACY_INSTALL_DIR_NAME)
+            })
+            .unwrap_or(false);
+    if !installed_here {
+        return exe.to_path_buf();
+    }
+    let want = dir.join(EXE_NAME);
+    if norm(exe) == norm(&want) {
+        let _ = create_desktop_shortcut(&want);
+        remove_legacy_shortcut(dir);
+        return want;
+    }
+    // 目标名若已存在（旧版本残留）先删除；改名前重试几次（旧进程句柄释放需要一点时间）
+    for _ in 0..20 {
+        if want.exists() {
+            let _ = fs::remove_file(&want);
+        }
+        if fs::rename(exe, &want).is_ok() {
+            let _ = create_desktop_shortcut(&want);
+            remove_legacy_shortcut(dir);
+            return want;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    exe.to_path_buf()
+}
+
+/// `--rename-exe <pid> <旧exe路径> <新exe路径>`：等待旧进程退出后把主程序改为新名称并刷新快捷方式。
+/// 用于旧版更新器把新版程序仍以旧文件名替换后，首次启动时把文件名统一为当前名称。
+pub fn run_rename_exe(args: &[String]) -> i32 {
+    if args.len() < 3 {
+        return 2;
+    }
+    let pid: u32 = args[0].parse().unwrap_or(0);
+    let old = PathBuf::from(&args[1]);
+    let new = PathBuf::from(&args[2]);
+    wait_pid_exit(pid, 20_000);
+    std::thread::sleep(Duration::from_millis(250));
+    if !old.is_file() {
+        return 0;
+    }
+    if norm(&old) == norm(&new) {
+        return 0;
+    }
+    for _ in 0..40 {
+        if new.exists() {
+            let _ = fs::remove_file(&new);
+        }
+        if fs::rename(&old, &new).is_ok() {
+            if let Some(dir) = new.parent() {
+                let _ = create_desktop_shortcut(&new);
+                remove_legacy_shortcut(dir);
+            }
+            return 0;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    1
+}
+
+/// 已安装模式下若当前 exe 仍是旧文件名（例如旧版更新器替换后），启动时派生 `--rename-exe`
+/// 助手在进程退出后把文件名统一为当前 `EXE_NAME`；不阻塞当前运行。
+pub fn schedule_self_rename_if_needed() {
+    let cur = current_exe();
+    let Some(dir) = cur.parent() else {
+        return;
+    };
+    let installed_here = dir.join(INSTALL_MARKER).is_file()
+        || dir
+            .file_name()
+            .map(|n| {
+                let n = n.to_string_lossy();
+                n.eq_ignore_ascii_case(INSTALL_DIR_NAME)
+                    || n.eq_ignore_ascii_case(LEGACY_INSTALL_DIR_NAME)
+            })
+            .unwrap_or(false);
+    if !installed_here {
+        return;
+    }
+    let want = dir.join(EXE_NAME);
+    if norm(&cur) == norm(&want) {
+        return;
+    }
+    let mut cmd = Command::new(&cur);
+    cmd.arg("--rename-exe")
+        .arg(std::process::id().to_string())
+        .arg(cur.as_os_str())
+        .arg(want.as_os_str())
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let _ = cmd.spawn();
+}
+
+// ------------------------------------------------------------------ 旧版安装目录迁移（X:/Air724UG → X:/Luat8910）
+
+/// 判断当前是否运行在旧版安装目录 `X:/Air724UG` 中、需要迁移到 `X:/Luat8910`。
+/// 返回 Some((旧目录, 新目录))。
+pub fn legacy_install_migration_target() -> Option<(PathBuf, PathBuf)> {
+    let cur = current_exe();
+    let dir = cur.parent()?.to_path_buf();
+    let parent = dir.parent()?.to_path_buf();
+    // 仅迁移位于磁盘根目录下的旧安装目录（如 D:/Air724UG → D:/Luat8910）
+    if parent.parent().is_some() {
+        return None;
+    }
+    let name = dir.file_name()?.to_string_lossy().into_owned();
+    if !name.eq_ignore_ascii_case(LEGACY_INSTALL_DIR_NAME) {
+        return None;
+    }
+    let new_dir = parent.join(INSTALL_DIR_NAME);
+    if norm(&new_dir) == norm(&dir) {
+        return None;
+    }
+    Some((dir, new_dir))
+}
+
+/// 若当前运行在旧版安装目录，则把自身复制到临时目录派生迁移助手并返回 true：
+/// 调用方应立即退出当前进程；助手会等待退出后把旧目录整体改名为 `X:/Luat8910`、
+/// 统一主程序名、刷新/清理桌面快捷方式，并从新目录重新启动程序。
+pub fn schedule_install_migration() -> bool {
+    let Some((old_dir, new_dir)) = legacy_install_migration_target() else {
+        return false;
+    };
+    let cur = current_exe();
+    let pid = std::process::id();
+    let helper_dir = std::env::temp_dir().join(format!("Luat8910Migrate-{}", pid));
+    let _ = fs::remove_dir_all(&helper_dir);
+    if fs::create_dir_all(&helper_dir).is_err() {
+        return false;
+    }
+    let helper = helper_dir.join("Luat8910Migrate.exe");
+    if fs::copy(&cur, &helper).is_err() {
+        let _ = fs::remove_dir_all(&helper_dir);
+        return false;
+    }
+    let mut cmd = Command::new(&helper);
+    cmd.arg("--migrate-install")
+        .arg(pid.to_string())
+        .arg(old_dir.as_os_str())
+        .arg(new_dir.as_os_str())
+        .arg(helper_dir.as_os_str())
+        .current_dir(&helper_dir)
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if cmd.spawn().is_err() {
+        let _ = fs::remove_dir_all(&helper_dir);
+        return false;
+    }
+    true
+}
+
+fn copy_file_overwrite(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if let Some(p) = dst.parent() {
+        fs::create_dir_all(p)?;
+    }
+    fs::copy(src, dst)?;
+    Ok(())
+}
+
+/// 递归复制目录：`only_missing=true` 时仅补齐目标不存在的文件（合并用）。
+fn copy_dir_tree(src: &Path, dst: &Path, only_missing: bool) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for e in fs::read_dir(src)? {
+        let e = e?;
+        let sp = e.path();
+        let dp = dst.join(e.file_name());
+        if sp.is_dir() {
+            copy_dir_tree(&sp, &dp, only_missing)?;
+        } else if sp.is_file() {
+            if only_missing && dp.exists() {
+                continue;
+            }
+            copy_file_overwrite(&sp, &dp)?;
+        }
+    }
+    Ok(())
+}
+
+/// 在目录顶层查找本程序的主程序（排除下载器 sprdflash.exe）：优先当前 `EXE_NAME`，
+/// 其次旧文件名 `Air724UG一键刷机.exe` 或名称含 8910 / air724 / flasher / 刷机 的 exe。
+fn find_exe_like(dir: &Path) -> Option<PathBuf> {
+    let want = dir.join(EXE_NAME);
+    if want.is_file() {
+        return Some(want);
+    }
+    let rd = fs::read_dir(dir).ok()?;
+    let mut cand: Option<PathBuf> = None;
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_file() {
+            continue;
+        }
+        let is_exe = p
+            .extension()
+            .map(|x| x.to_string_lossy().eq_ignore_ascii_case("exe"))
+            .unwrap_or(false);
+        if !is_exe {
+            continue;
+        }
+        let n = p
+            .file_name()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if n == "sprdflash.exe" || n.starts_with("luat8910migrate") {
+            continue;
+        }
+        if n.contains("8910") || n.contains("air724") || n.contains("flasher") || n.contains("刷机") {
+            cand = Some(p);
+            break;
+        }
+    }
+    cand
+}
+
+/// 把目录顶层的主程序统一命名为 `EXE_NAME` 并返回其路径（已是新名称则直接返回）。
+fn normalize_exe_in_dir(dir: &Path) -> Option<PathBuf> {
+    let want = dir.join(EXE_NAME);
+    if want.is_file() {
+        return Some(want);
+    }
+    let old = find_exe_like(dir)?;
+    let _ = fs::remove_file(&want);
+    if fs::rename(&old, &want).is_ok() {
+        Some(want)
+    } else {
+        Some(old)
+    }
+}
+
+/// 修正 settings.json 中记录的旧目录绝对路径（如 firmware_path 指向 X:/Air724UG/firmware/...）。
+fn fix_settings_paths(new_dir: &Path, old_dir: &Path) {
+    let sp = new_dir.join("settings.json");
+    let Ok(text) = fs::read_to_string(&sp) else {
+        return;
+    };
+    let old_s = old_dir.to_string_lossy().replace('/', "\\");
+    let old_s = old_s.trim_end_matches('\\');
+    let new_s = new_dir.to_string_lossy().replace('/', "\\");
+    let new_s = new_s.trim_end_matches('\\');
+    if old_s.is_empty() || new_s.is_empty() {
+        return;
+    }
+    let old_esc = old_s.replace('\\', "\\\\");
+    let new_esc = new_s.replace('\\', "\\\\");
+    let replaced = text.replace(&old_esc, &new_esc).replace(old_s, new_s);
+    if replaced != text {
+        let _ = fs::write(&sp, replaced);
+    }
+}
+
+/// 让 cmd 在稍后（本进程退出后）删除目录（隐藏窗口运行）。
+fn schedule_delete_dir(dir: &Path) {
+    if !dir.exists() {
+        return;
+    }
+    let mut c = Command::new("cmd");
+    c.current_dir(std::env::temp_dir());
+    c.raw_arg(format!(
+        "/c ping -n 2 127.0.0.1 >nul & rmdir /s /q \"{}\"",
+        dir.display()
+    ));
+    let _ = c
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// 删除目录（带重试，最多等待 `max_ms` 毫秒；旧目录为空时 remove_dir 也能清掉）。
+fn remove_dir_wait(dir: &Path, max_ms: u64) {
+    let t0 = std::time::Instant::now();
+    loop {
+        if !dir.exists() {
+            return;
+        }
+        let _ = fs::remove_dir_all(dir);
+        if !dir.exists() {
+            return;
+        }
+        let _ = fs::remove_dir(dir);
+        if !dir.exists() {
+            return;
+        }
+        if t0.elapsed().as_millis() as u64 >= max_ms {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+/// 迁移助手：等待主进程退出 → 把旧目录 `X:/Air724UG` 改名为 `X:/Luat8910`（失败时复制后删除旧目录）
+/// → 统一主程序名、修正设置里的旧路径、清理指向旧目录的桌面快捷方式并新建快捷方式 → 从新目录启动。
+/// 用法：`--migrate-install <等待退出的进程号> <旧目录> <新目录> [助手临时目录]`
+pub fn run_migrate_install(args: &[String]) -> i32 {
+    if args.len() < 3 {
+        return 2;
+    }
+    let pid: u32 = args[0].parse().unwrap_or(0);
+    let old_dir = PathBuf::from(&args[1]);
+    let new_dir = PathBuf::from(&args[2]);
+    let helper_dir = args.get(3).map(PathBuf::from);
+    wait_pid_exit(pid, 30_000);
+    std::thread::sleep(Duration::from_millis(350));
+    let mut ok = false;
+    if old_dir.is_dir() {
+        if !new_dir.exists() {
+            // 同盘改名最干净，完整保留固件、日志与设置；旧进程句柄释放可能稍有延迟，重试几次
+            let mut renamed = false;
+            for _ in 0..25 {
+                if fs::rename(&old_dir, &new_dir).is_ok() {
+                    renamed = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            if renamed {
+                ok = true;
+            } else if copy_dir_tree(&old_dir, &new_dir, false).is_ok() {
+                remove_dir_wait(&old_dir, 5000);
+                ok = true;
+            }
+        } else {
+            // 目标目录已存在（例如上次迁移中断）：仅补齐缺失文件，随后删除旧目录
+            let merged = copy_dir_tree(&old_dir, &new_dir, true).is_ok();
+            if merged {
+                remove_dir_wait(&old_dir, 5000);
+            }
+            ok = new_dir.join(INSTALL_MARKER).is_file() || find_exe_like(&new_dir).is_some();
+        }
+    } else {
+        ok = new_dir.is_dir()
+            && (new_dir.join(INSTALL_MARKER).is_file() || find_exe_like(&new_dir).is_some());
+    }
+    // 兜底：旧目录即使已空也尽量删掉（含仅剩空目录的情况）
+    if old_dir.exists() {
+        remove_dir_wait(&old_dir, 2000);
+    }
+    let mut launched = false;
+    if ok {
+        if !new_dir.join(INSTALL_MARKER).is_file() {
+            let _ = fs::write(
+                new_dir.join(INSTALL_MARKER),
+                format!("installed {}\r\n", APP_VERSION),
+            );
+        }
+        fix_settings_paths(&new_dir, &old_dir);
+        if let Some(exe) = normalize_exe_in_dir(&new_dir) {
+            if exe.is_file() {
+                let _ = create_desktop_shortcut(&exe);
+                remove_shortcuts_pointing_to(&old_dir);
+                remove_legacy_shortcut(&old_dir);
+                let mut cmd = Command::new(&exe);
+                cmd.current_dir(&new_dir);
+                if cmd.spawn().is_ok() {
+                    launched = true;
+                }
+            }
+        }
+    }
+    if !launched {
+        // 迁移未成功：回退启动旧目录里的程序，并跳过迁移避免反复重启
+        if let Some(e) = find_exe_like(&old_dir) {
+            let mut cmd = Command::new(&e);
+            cmd.arg("--skip-migrate").current_dir(&old_dir);
+            let _ = cmd.spawn();
+        }
+    }
+    if let Some(hd) = helper_dir {
+        schedule_delete_dir(&hd);
+    }
+    if ok {
+        0
+    } else {
+        1
+    }
 }
 
 // ------------------------------------------------------------------ HTTP(S)：WinHTTP（系统自带，无需额外依赖）
@@ -1539,7 +2001,7 @@ fn http_fetch(
     on_total: &mut dyn FnMut(Option<u64>),
 ) -> Result<(), String> {
     let (tls, host, port, path) = parse_url(url)?;
-    let agent = wide(&format!("Air724UG-Flasher/{}", APP_VERSION));
+    let agent = wide(&format!("{}/{}", ASSET_PREFIX, APP_VERSION));
     let mut session = unsafe { WinHttpOpen(agent.as_ptr(), 4, std::ptr::null(), std::ptr::null(), 0) };
     if session.is_null() {
         session = unsafe { WinHttpOpen(agent.as_ptr(), 0, std::ptr::null(), std::ptr::null(), 0) };

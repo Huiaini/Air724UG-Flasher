@@ -1,6 +1,6 @@
 //! 内嵌资源按需解包（下载器、驱动、图标内嵌，开箱即用；固件不内嵌，必须手动加载）。
-//! - 所有资源只按需解包到临时目录 `%TEMP%\Air724UG-<版本>-<pid>`（不可写时回退 %LOCALAPPDATA%\Air724UG\run-<pid>），
-//!   关闭程序时整体删除；启动时顺带清理历史残留的 Air724UG-* 临时目录。
+//! - 所有资源只按需解包到临时目录 `%TEMP%\Luat8910-<版本>-<pid>`（不可写时回退 %LOCALAPPDATA%\Luat8910\run-<pid>），
+//!   关闭程序时整体删除；启动时顺带清理历史残留的 Luat8910-* / Air724UG-* 临时目录。
 //! - 安装版：安装目录只保留必要的 logs / firmware / update / settings.json；
 //!   绿化便携版：所有运行数据（settings.json / firmware / logs / 解包出的工具与驱动）都在本次运行的临时目录，退出即清理，
 //!   exe 所在目录不产生任何文件。
@@ -19,6 +19,13 @@ static CACHE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 pub const ASSET_VERSION: &str = APP_VERSION;
 
+/// 当前临时目录前缀；`Air724UG-` 为旧版前缀（仅用于启动时清理历史残留）。
+pub const TEMP_PREFIX: &str = "Luat8910-";
+const LEGACY_TEMP_PREFIX: &str = "Air724UG-";
+/// %LOCALAPPDATA% 下的数据目录名；旧版为 `Air724UG`（仅用于兼容读取与清理）。
+pub const LOCAL_DIR: &str = "Luat8910";
+const LEGACY_LOCAL_DIR: &str = "Air724UG";
+
 fn writable_dir(d: &Path) -> bool {
     if fs::create_dir_all(d).is_err() {
         return false;
@@ -33,7 +40,7 @@ fn writable_dir(d: &Path) -> bool {
 }
 
 fn run_dir() -> PathBuf {
-    std::env::temp_dir().join(format!("Air724UG-{}-{}", APP_VERSION, std::process::id()))
+    std::env::temp_dir().join(format!("{}{}-{}", TEMP_PREFIX, APP_VERSION, std::process::id()))
 }
 
 fn local_run_dir() -> Option<PathBuf> {
@@ -43,7 +50,7 @@ fn local_run_dir() -> Option<PathBuf> {
     }
     Some(
         PathBuf::from(local)
-            .join("Air724UG")
+            .join(LOCAL_DIR)
             .join(format!("run-{}", std::process::id())),
     )
 }
@@ -70,7 +77,7 @@ extern "system" {
 }
 
 /// 目录名末尾的进程号对应进程是否仍在运行。
-/// 便携版的数据目录（settings.json / firmware / logs）就在 `Air724UG-<版本>-<pid>` 里，
+/// 便携版的数据目录（settings.json / firmware / logs）就在 `Luat8910-<版本>-<pid>` 里，
 /// 清理历史残留时必须跳过仍在运行的实例，避免第二个实例启动时误删第一个实例的数据。
 fn owner_alive(name: &str) -> bool {
     let pid: u32 = match name.rsplit('-').next().and_then(|s| s.parse().ok()) {
@@ -93,6 +100,7 @@ fn owner_alive(name: &str) -> bool {
 }
 
 /// 启动时清理历史残留的临时目录（仍在运行的实例目录跳过，其余整目录删除）。
+/// 同时兼容清理旧版 `Air724UG-*` 残留。
 pub fn sweep_stale_temp() {
     let tmp = std::env::temp_dir();
     let me = run_dir();
@@ -101,7 +109,27 @@ pub fn sweep_stale_temp() {
         for e in rd.flatten() {
             let p = e.path();
             let name = e.file_name().to_string_lossy().into_owned();
-            if !name.starts_with("Air724UG-") || p == me || owner_alive(&name) {
+            let ours = name.starts_with(TEMP_PREFIX) || name.starts_with(LEGACY_TEMP_PREFIX);
+            let migrate_helper = name.starts_with("Luat8910Migrate-");
+            if !(ours || migrate_helper) || p == me {
+                continue;
+            }
+            // 迁移助手目录名末尾是主进程号（主进程此时已退出），不能据此判断助手是否仍在运行，
+            // 因此交给助手自身退出后删除，这里仅清理一天前的残留
+            if migrate_helper {
+                let old = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .map(|d| d.as_secs() > 86_400)
+                    .unwrap_or(false);
+                if old && p.is_dir() {
+                    let _ = fs::remove_dir_all(&p);
+                }
+                continue;
+            }
+            if owner_alive(&name) {
                 continue;
             }
             if p.is_dir() {
@@ -110,21 +138,23 @@ pub fn sweep_stale_temp() {
         }
     }
     if let Some(local) = std::env::var("LOCALAPPDATA").ok().filter(|s| !s.is_empty()) {
-        let base = PathBuf::from(local).join("Air724UG");
-        if let Ok(rd) = fs::read_dir(&base) {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().into_owned();
-                let p = e.path();
-                if p.is_dir() && name.starts_with("run-") {
-                    if let Some(m) = &me_local {
-                        if p == *m {
+        for dir_name in [LOCAL_DIR, LEGACY_LOCAL_DIR] {
+            let base = PathBuf::from(&local).join(dir_name);
+            if let Ok(rd) = fs::read_dir(&base) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let p = e.path();
+                    if p.is_dir() && name.starts_with("run-") {
+                        if let Some(m) = &me_local {
+                            if p == *m {
+                                continue;
+                            }
+                        }
+                        if owner_alive(&name) {
                             continue;
                         }
+                        let _ = fs::remove_dir_all(&p);
                     }
-                    if owner_alive(&name) {
-                        continue;
-                    }
-                    let _ = fs::remove_dir_all(&p);
                 }
             }
         }
@@ -136,13 +166,15 @@ pub fn sweep_stale_temp() {
 pub fn cleanup_legacy() {
     let _ = fs::remove_dir_all(crate::update::install_dir().join("cache"));
     if let Some(local) = std::env::var("LOCALAPPDATA").ok().filter(|s| !s.is_empty()) {
-        let base = PathBuf::from(local).join("Air724UG");
-        if let Ok(rd) = fs::read_dir(&base) {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().into_owned();
-                let p = e.path();
-                if p.is_dir() && name.starts_with("assets-") {
-                    let _ = fs::remove_dir_all(&p);
+        for dir_name in [LOCAL_DIR, LEGACY_LOCAL_DIR] {
+            let base = PathBuf::from(&local).join(dir_name);
+            if let Ok(rd) = fs::read_dir(&base) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let p = e.path();
+                    if p.is_dir() && name.starts_with("assets-") {
+                        let _ = fs::remove_dir_all(&p);
+                    }
                 }
             }
         }
