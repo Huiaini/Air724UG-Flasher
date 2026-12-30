@@ -1085,6 +1085,14 @@ impl AtPanel {
                 .ports
                 .iter()
                 .any(|p| p.kind == PortKind::Demo && p.device == dev);
+        // 若当前选中的不是 AT 口（例如模块重启瞬间串口列表里只剩下载口），
+        // 不记住该端口，刷机结束后由 resume_after_flasher 自动选回 AT 口
+        let is_at_like = demo
+            || self
+                .ports
+                .iter()
+                .any(|p| p.device == dev && matches!(p.kind, PortKind::At | PortKind::Demo));
+        let dev = if is_at_like { dev } else { String::new() };
         let baud = self.baud();
         self.resume = Some((dev, baud, demo));
         self.emit_note("warn", "刷机工具需要占用串口，AT 终端已暂时断开；结束后自动重连");

@@ -390,6 +390,18 @@ impl App {
         let _ = self.flash.start_flash();
     }
 
+    /// 刷机运行期间（单次刷机全过程 / 连续刷机等待下一块设备的空档），若 AT 终端被连接
+    /// 或自动重连（例如操作员手动点「连接」、模块重启后自动重连），立即让它让出串口并
+    /// 暂停轮询，避免抢占 COM 口导致刷机工具无法发送 AT*DOWNLOAD=1 或烧录失败；
+    /// 刷机停止后由 maybe_resume_at 自动重连。
+    fn enforce_at_paused_for_flash(&mut self) {
+        if self.flash.running && !self.at.is_idle() {
+            if self.at.release_for_flasher() {
+                self.flash.resume_pending = true;
+            }
+        }
+    }
+
     /// 刷机未运行且之前让出了 AT 串口时，安排 AT 终端自动重连（刷机进行中不抢串口）。
     fn maybe_resume_at(&mut self) {
         if self.flash.resume_pending && !self.flash.running {
@@ -2483,6 +2495,7 @@ impl eframe::App for App {
         }
         self.borderless_fix(ctx);
         self.pump_events(now);
+        self.enforce_at_paused_for_flash();
         self.poll_updates(ctx);
         // 启动后自动按更新通道检查一次（后台线程，不阻塞界面；未配置更新源时跳过）
         if !self.upd_auto_checked {
