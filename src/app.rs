@@ -1864,18 +1864,34 @@ impl App {
                         Some(t) if t > 0 => (done as f32 / t as f32).clamp(0.0, 1.0),
                         _ => 0.0,
                     };
+                    ui.add_space(3.0);
                     let (rect, _) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), 6.0),
+                        Vec2::new(ui.available_width().max(160.0), 6.0),
                         Sense::hover(),
                     );
                     let p = ui.painter();
                     p.rect_filled(rect, Rounding::same(3.0), LINE);
-                    if frac > 0.0 {
+                    if total.map_or(false, |t| t > 0) {
+                        if frac > 0.0 {
+                            let r2 = egui::Rect::from_min_size(
+                                rect.min,
+                                Vec2::new((rect.width() * frac).max(3.0), rect.height()),
+                            );
+                            p.rect_filled(r2, Rounding::same(3.0), ACCENT);
+                        }
+                    } else {
+                        // 服务器未返回总大小时显示往返滑动的进度段，避免进度条看起来没动
+                        let t = ui.input(|i| i.time) as f32;
+                        let seg_w = rect.width() * 0.28;
+                        let span = (rect.width() - seg_w).max(1.0);
+                        let phase = ((t * 0.6) % 2.0 - 1.0).abs();
+                        let x = rect.left() + span * phase;
                         let r2 = egui::Rect::from_min_size(
-                            rect.min,
-                            Vec2::new(rect.width() * frac, rect.height()),
+                            egui::pos2(x, rect.top()),
+                            Vec2::new(seg_w, rect.height()),
                         );
                         p.rect_filled(r2, Rounding::same(3.0), ACCENT);
+                        ui.ctx().request_repaint_after(Duration::from_millis(40));
                     }
                 }
                 if !self.upd_msg.is_empty() {
@@ -1934,6 +1950,10 @@ impl App {
                         )
                         .wrap(),
                     );
+                }
+                // 检查/下载更新期间把更新状态与进度条滚动到可见区域（内容较长时默认会被裁在滚动区下方）
+                if self.upd_busy || self.upd_downloading {
+                    ui.scroll_to_rect(ui.min_rect(), Some(Align::BOTTOM));
                 }
                     });
                 ui.add_space(10.0);

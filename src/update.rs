@@ -2068,19 +2068,24 @@ fn http_fetch(
     if ok == 0 || status != 200 {
         return Err(format!("服务器返回 HTTP {}", if ok == 0 { 0 } else { status }));
     }
-    let mut clen: u64 = 0;
-    let mut len2: u32 = 8;
+    // WINHTTP_QUERY_CONTENT_LENGTH = 5（注意不是 2，2 是 CONTENT_TRANSFER_ENCODING，会查不到导致总大小未知）
+    let mut clen: u32 = 0;
+    let mut len2: u32 = 4;
     let ok_len = unsafe {
         WinHttpQueryHeaders(
             req.0,
-            0x2000_0000 | 2, // CONTENT_LENGTH | NUMBER
+            0x2000_0000 | 5, // CONTENT_LENGTH | NUMBER
             std::ptr::null(),
-            &mut clen as *mut u64 as *mut c_void,
+            &mut clen as *mut u32 as *mut c_void,
             &mut len2,
             std::ptr::null_mut(),
         )
     };
-    on_total(if ok_len != 0 && clen > 0 { Some(clen) } else { None });
+    on_total(if ok_len != 0 && clen > 0 {
+        Some(clen as u64)
+    } else {
+        None
+    });
 
     let mut buf = vec![0u8; 128 * 1024];
     loop {
