@@ -970,12 +970,11 @@ impl App {
                     let (sig_t, sig_c) = self.at.stat("sig");
                     let (reg_t, reg_c) = self.at.stat("reg");
                     let (oper_t, oper_c) = self.at.stat("oper");
-                    let cols: [(&str, String, Color32); 6] = [
+                    let cols: [(&str, String, Color32); 5] = [
                         ("SIM 卡", sim_t, sim_c),
                         ("信号 CSQ", sig_t, sig_c),
                         ("网络注册", reg_t, reg_c),
                         ("运营商", oper_t, oper_c),
-                        ("刷机状态", self.flash.state_text.clone(), TEXT),
                         ("固件", fw_raw, TEXT),
                     ];
                     // 前 4 列（SIM / 信号 / 网络注册 / 运营商）的悬浮详情
@@ -985,9 +984,37 @@ impl App {
                         self.at.tooltip_reg(),
                         self.at.tooltip_oper(),
                     ];
-                    // 右侧六列等宽分配、左侧品牌区按内容测量：任何窗口宽度 / 字体缩放下都不会越界
+                    // 原「刷机状态」列改为电压 / 温度显示（AT+CBC / AT+RFTEMPERATURE?）
+                    let vt_tip = self.at.tooltip_vt();
+                    let vbat_mv = self.at.det_vbat_mv.filter(|&mv| mv > 0);
+                    let temp_c = self
+                        .at
+                        .det_temp
+                        .filter(|t| t.is_finite() && *t > -50.0 && *t < 150.0);
+                    let v_txt = match vbat_mv {
+                        Some(mv) => format!("{:.2}V", mv as f32 / 1000.0),
+                        None => "—".to_string(),
+                    };
+                    let t_txt = match temp_c {
+                        Some(t) => format!("{:.1}℃", t),
+                        None => "—".to_string(),
+                    };
+                    let v_col = match vbat_mv {
+                        Some(mv) if mv < 3300 => RED,
+                        Some(mv) if mv < 3500 => AMBER,
+                        Some(_) => ACCENT,
+                        None => MUTED,
+                    };
+                    let t_col = match temp_c {
+                        Some(t) if t >= 60.0 => RED,
+                        Some(t) if t >= 45.0 => AMBER,
+                        Some(_) => GREEN,
+                        None => MUTED,
+                    };
+                    // 品牌区：Logo + 居中三行（型号 / 连接状态 / 串口信息）；右侧 6 列等分
                     let gap = if compact_card { 6.0 } else { 10.0 };
                     let sep_w = 1.0;
+                    let row_h = 54.0;
                     let pill_txt = if connected { "● 已连接" } else { "○ 未连接" };
                     // 连接后直接显示检测到的模组型号（识别不到时显示通用名称）
                     let brand_txt: String = if connected {
@@ -999,21 +1026,37 @@ impl App {
                     };
                     let title_w = text_w(ui, &brand_txt, bold(FS13));
                     let pill_w = text_w(ui, pill_txt, bold(FS8)) + 16.0;
-                    let brand_w = (42.0 + 10.0 + title_w + 8.0 + pill_w + 4.0).max(150.0);
+                    let sub_w = text_w(ui, &sub, mono(FS9)).min(150.0);
+                    let brand_text_w = title_w.max(pill_w).max(sub_w);
+                    let brand_w = (44.0 + 10.0 + brand_text_w + 6.0).max(150.0);
                     let stats_w = (avail - brand_w - 8.0).max(240.0);
-                    let col_w = ((stats_w - gap - 5.0 * (gap * 2.0 + sep_w)) / 6.0).max(44.0);
+                    let inner_w = (stats_w - gap - 5.0 * (gap * 2.0 + sep_w)).max(240.0);
+                    // 电压/温度两段纯文字并排，按实际文字宽度分配，避免放大字号时被截断
+                    let vt_font = bold(FS11);
+                    let vt_gap = 6.0;
+                    let vt_need = text_w(ui, &v_txt, vt_font.clone())
+                        + text_w(ui, &t_txt, vt_font.clone())
+                        + vt_gap
+                        + 2.0;
+                    let vt_w = vt_need.min(inner_w * 0.42).max(76.0);
+                    let col_w = ((inner_w - vt_w) / 5.0).max(40.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
+                        // 品牌区：Logo + 居中文字（型号在上、已连接胶囊在名字下方、串口信息在最下）
                         ui.allocate_ui_with_layout(
-                            Vec2::new(brand_w, 44.0),
+                            Vec2::new(brand_w, row_h),
                             Layout::left_to_right(Align::Center),
                             |ui| {
                                 ui.set_min_width(brand_w);
                                 ui.spacing_mut().item_spacing.x = 10.0;
                                 crate::theme::logo_badge(ui, 44.0);
-                                ui.vertical(|ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                let text_col_w = (brand_w - 44.0 - 10.0).max(80.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(text_col_w, row_h),
+                                    Layout::top_down(Align::Center),
+                                    |ui| {
+                                        ui.set_min_width(text_col_w);
+                                        ui.spacing_mut().item_spacing.y = 0.0;
                                         let brand_resp = ui
                                             .add(
                                                 egui::Label::new(
@@ -1029,7 +1072,7 @@ impl App {
                                             self.support_intro_open = true;
                                         }
                                         if connected {
-                                            pill(ui, "● 已连接", GREEN_SOFT, GREEN, bold(FS8), 8.0, 2.0);
+                                            pill(ui, "● 已连接", GREEN_SOFT, GREEN, bold(FS8), 8.0, 1.5);
                                         } else {
                                             pill(
                                                 ui,
@@ -1038,22 +1081,21 @@ impl App {
                                                 MUTED,
                                                 bold(FS8),
                                                 8.0,
-                                                2.0,
+                                                1.5,
                                             );
                                         }
-                                    });
-                                    ui.add_space(1.0);
-                                    let sub_fit = fit_text(ui, &sub, mono(FS9), brand_w - 64.0);
-                                    ui.label(
-                                        egui::RichText::new(sub_fit)
-                                            .font(mono(FS9))
-                                            .color(SUB),
-                                    );
-                                });
+                                        let sub_fit = fit_text(ui, &sub, mono(FS9), text_col_w);
+                                        ui.label(
+                                            egui::RichText::new(sub_fit)
+                                                .font(mono(FS9))
+                                                .color(SUB),
+                                        );
+                                    },
+                                );
                             },
                         );
-                        // 右侧统计列（等宽对齐，超长值用 … 截断）
-                        for (i, (title, val, color)) in cols.iter().enumerate() {
+                        // 右侧 6 列：SIM / 信号 / 网络注册 / 运营商 / 电压·温度 / 固件
+                        for i in 0..6usize {
                             if i == 0 {
                                 ui.add_space(gap);
                             } else {
@@ -1063,15 +1105,67 @@ impl App {
                                 ui.painter().rect_filled(rect, 0.0, LINE);
                                 ui.add_space(gap);
                             }
-                            let title_fit = fit_text(ui, title, font(FS8), col_w);
-                            let val_fit = fit_text(ui, val, bold(FS11), col_w);
+                            if i == 4 {
+                                // 电压 / 温度：与其它列一致的纯文字（彩色粗体，无底色块），整列居中
+                                let title_fit = fit_text(ui, "电压 · 温度", font(FS8), vt_w);
+                                let vt_inner = ui.allocate_ui_with_layout(
+                                    Vec2::new(vt_w, row_h),
+                                    Layout::top_down(Align::Center),
+                                    |ui| {
+                                        ui.set_min_width(vt_w);
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            egui::RichText::new(title_fit)
+                                                .font(font(FS8))
+                                                .color(MUTED),
+                                        );
+                                        let vw = text_w(ui, &v_txt, vt_font.clone());
+                                        let tw = text_w(ui, &t_txt, vt_font.clone());
+                                        let group_w = (vw + vt_gap + tw).min(vt_w);
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(group_w, 16.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = vt_gap;
+                                                ui.label(
+                                                    egui::RichText::new(&v_txt)
+                                                        .font(vt_font.clone())
+                                                        .color(v_col),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(&t_txt)
+                                                        .font(vt_font.clone())
+                                                        .color(t_col),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                                let hover = ui.interact(
+                                    vt_inner.response.rect,
+                                    ui.id().with("summary_tip_vt"),
+                                    Sense::hover(),
+                                );
+                                hover
+                                    .on_hover_cursor(egui::CursorIcon::Help)
+                                    .on_hover_ui(|ui| {
+                                        kv_tooltip(ui, &vt_tip);
+                                    });
+                                continue;
+                            }
+                            let ci = if i < 4 { i } else { 4 };
+                            let (title, val, color) = &cols[ci];
+                            let cw = col_w;
+                            let title_fit = fit_text(ui, title, font(FS8), cw);
+                            let val_fit = fit_text(ui, val, bold(FS11), cw);
                             let inner = ui.allocate_ui_with_layout(
-                                Vec2::new(col_w, 44.0),
-                                Layout::top_down(Align::Min),
+                                Vec2::new(cw, row_h),
+                                Layout::top_down(Align::Center),
                                 |ui| {
-                                    ui.set_min_width(col_w);
+                                    ui.set_min_width(cw);
                                     ui.spacing_mut().item_spacing.y = 2.0;
-                                    ui.add_space(2.0);
+                                    ui.add_space(8.0);
                                     ui.label(
                                         egui::RichText::new(title_fit)
                                             .font(font(FS8))
@@ -1084,16 +1178,16 @@ impl App {
                                     );
                                 },
                             );
-                            if i < 4 {
+                            if ci < 4 && i < 4 {
                                 let hover = ui.interact(
                                     inner.response.rect,
-                                    ui.id().with(("summary_tip", i)),
+                                    ui.id().with(("summary_tip", ci)),
                                     Sense::hover(),
                                 );
                                 hover
                                     .on_hover_cursor(egui::CursorIcon::Help)
                                     .on_hover_ui(|ui| {
-                                        kv_tooltip(ui, &tips[i]);
+                                        kv_tooltip(ui, &tips[ci]);
                                     });
                             }
                         }

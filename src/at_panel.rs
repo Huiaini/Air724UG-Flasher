@@ -171,12 +171,18 @@ pub const POLL_CMDS: [(&str, &str); 5] = [
     ("AT+CEREG?", "+CEREG:"),
     ("AT+COPS?", "+COPS:"),
 ];
-pub const POLL_INTERVAL: f64 = 3.0;
+pub const POLL_INTERVAL: f64 = 10.0;
+/// 供电电压 / 射频温度查询：变化较慢，独立慢速轮询（每 VT_INTERVAL 秒一轮），不占用主轮询节奏。
+pub const VT_CMDS: [(&str, &str); 2] = [
+    ("AT+CBC", "+CBC:"),
+    ("AT+RFTEMPERATURE?", "+RFTEMPERATURE:"),
+];
+pub const VT_INTERVAL: f64 = 20.0;
 /// 连接后先发一次的初始化指令（对齐官方工具：开启带 TAC/小区 ID 的注册主动上报）
 pub const INIT_CMDS: [&str; 3] = ["AT+CREG=2", "AT+CGREG=2", "AT+CEREG=2"];
 /// 状态栏悬浮详情的补充查询（与官方工具刷新参数对齐：ICCID / 本机号码 / 承载上下文（APN + 完整
-/// IPv4/IPv6 + DNS，AT+CGCONTRDP）/ 网络 IP / IMSI / PDP 上下文 / 模块时间 / 射频温度 / 扩展网络信息），每 12 秒顺带查询一轮
-pub const DETAIL_CMDS: [(&str, &str); 9] = [
+/// IPv4/IPv6 + DNS，AT+CGCONTRDP）/ 网络 IP / IMSI / PDP 上下文 / 模块时间 / 扩展网络信息），每 60 秒顺带查询一轮
+pub const DETAIL_CMDS: [(&str, &str); 8] = [
     ("AT+ICCID", "+ICCID:"),
     ("AT+CNUM", "+CNUM:"),
     ("AT+CGCONTRDP", "+CGCONTRDP:"),
@@ -184,12 +190,11 @@ pub const DETAIL_CMDS: [(&str, &str); 9] = [
     ("AT+CIMI", "+CIMI:"),
     ("AT+CGDCONT?", "+CGDCONT:"),
     ("AT+CCLK?", "+CCLK:"),
-    ("AT+RFTEMPERATURE?", "+RFTEMPERATURE:"),
     ("AT+EEMGINFO?", "+EEMGINFO:"),
 ];
-pub const DETAIL_INTERVAL: f64 = 12.0;
+pub const DETAIL_INTERVAL: f64 = 60.0;
 /// 尚未拿到网络 IP 时的快速重试间隔（模块重启/刚注册后 PDP 激活有延迟）
-pub const DETAIL_RETRY_INTERVAL: f64 = 4.0;
+pub const DETAIL_RETRY_INTERVAL: f64 = 8.0;
 
 /// AT+CESQ 扩展信号质量（3GPP TS 27.007 §8.69）：
 /// rxlev 0~63 / ber 0~7 / rscp 0~96 / ecno 0~49 / rsrq 0~34 / rsrp 0~97，99 或 255 表示不可用
@@ -744,6 +749,11 @@ pub struct AtPanel {
     pub det_cesq_raw: String,
     /// AT+RFTEMPERATURE? 射频温度（℃）
     pub det_temp: Option<f32>,
+    /// AT+CBC 供电电压（mV）
+    pub det_vbat_mv: Option<u32>,
+    /// AT+CBC 电池电量百分比与充电状态（<bcs>,<bcl>）
+    pub det_bat_pct: Option<u32>,
+    pub det_bat_bcs: Option<u32>,
     /// AT+EEMGINFO? 扩展信息（原样显示）
     pub det_eem_raw: String,
     /// AT+CGDCONT? / *CGEV 上报的 APN
@@ -753,6 +763,9 @@ pub struct AtPanel {
     pub det_cclk_raw: String,
     pub det_poll_next: f64,
     pub det_idx: usize,
+    /// 电压 / 温度慢速轮询（AT+CBC / AT+RFTEMPERATURE?）
+    pub vt_poll_next: f64,
+    pub vt_idx: usize,
     /// 连接后初始化指令（INIT_CMDS）的发送进度
     pub init_idx: usize,
     // UI 交互标志
@@ -831,12 +844,17 @@ impl AtPanel {
             det_cesq: None,
             det_cesq_raw: String::new(),
             det_temp: None,
+            det_vbat_mv: None,
+            det_bat_pct: None,
+            det_bat_bcs: None,
             det_eem_raw: String::new(),
             det_apn: None,
             det_cclk: None,
             det_cclk_raw: String::new(),
             det_poll_next: 0.0,
             det_idx: 0,
+            vt_poll_next: 0.0,
+            vt_idx: 0,
             init_idx: 0,
             focus_input: false,
             open_quick: false,
@@ -921,11 +939,15 @@ impl AtPanel {
         self.det_cesq = None;
         self.det_cesq_raw.clear();
         self.det_temp = None;
+        self.det_vbat_mv = None;
+        self.det_bat_pct = None;
+        self.det_bat_bcs = None;
         self.det_eem_raw.clear();
         self.det_apn = None;
         self.det_cclk = None;
         self.det_cclk_raw.clear();
         self.det_idx = 0;
+        self.vt_idx = 0;
         for (_, t, c) in self.stats.iter_mut() {
             *t = "—".to_string();
             *c = DIM;
@@ -1027,10 +1049,13 @@ impl AtPanel {
             self.init_idx = 0;
             self.det_idx = 0;
             self.det_poll_next = now_secs() + 0.8;
+            self.vt_idx = 0;
+            self.vt_poll_next = now_secs() + 0.5;
             self.focus_input = true;
         } else if state == "idle" {
             self.poll_inflight = None;
             self.det_idx = 0;
+            self.vt_idx = 0;
             self.init_idx = 0;
         }
         if let Some(dev) = device {
@@ -1537,6 +1562,30 @@ impl AtPanel {
             }
             return;
         }
+        // ---- 电池 / 供电（AT+CBC）：+CBC: <bcs>,<bcl>,<voltage(mV)>，如 +CBC: 1,65,3871
+        if low.starts_with("+cbc:") {
+            let rest = s[4..].trim(); // s[4..] 从 ':' 之后? "+CBC:" 长度为 5
+            let rest = rest.strip_prefix(':').unwrap_or(rest).trim();
+            let vals: Vec<u32> = rest
+                .split(',')
+                .filter_map(|x| {
+                    let t = x.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        t.parse::<u32>().ok()
+                    }
+                })
+                .collect();
+            if vals.len() >= 2 {
+                self.det_bat_bcs = Some(vals[0]);
+                self.det_bat_pct = Some(vals[1]);
+            }
+            if vals.len() >= 3 && vals[2] > 0 {
+                self.det_vbat_mv = Some(vals[2]);
+            }
+            return;
+        }
         // ---- 射频温度（AT+RFTEMPERATURE?）：+RFTEMPERATURE: 17.85
         if low.starts_with("+rftemperature:") {
             let rest = s[15..].trim();
@@ -1921,13 +1970,29 @@ impl AtPanel {
             return;
         }
         if self.poll_idx >= POLL_CMDS.len() {
-            // 主轮询 4 条完成：到时间就顺带查询一次悬浮详情（ICCID / 手机号 / 网络 IP / IMSI）
+            // 电压 / 温度慢速轮询：每 VT_INTERVAL 秒连发 AT+CBC 与 AT+RFTEMPERATURE?，不增加主轮询负担
+            if now >= self.vt_poll_next && self.vt_idx < VT_CMDS.len() {
+                let (cmd, prefix) = VT_CMDS[self.vt_idx];
+                self.vt_idx += 1;
+                if self.vt_idx >= VT_CMDS.len() {
+                    self.vt_idx = 0;
+                    self.vt_poll_next = now + VT_INTERVAL;
+                }
+                let payload = format!("{}{}", cmd, self.eol());
+                if self.term.send(payload.as_bytes(), Some(cmd)) {
+                    self.poll_inflight = Some((cmd.to_string(), prefix.to_string(), now + 1.2));
+                } else {
+                    self.poll_next = now + 0.5;
+                }
+                return;
+            }
+            // 主轮询完成：到时间就顺带查询一次悬浮详情（ICCID / 手机号 / 网络 IP / IMSI）
             if now >= self.det_poll_next && self.det_idx < DETAIL_CMDS.len() {
                 let (cmd, prefix) = DETAIL_CMDS[self.det_idx];
                 self.det_idx += 1;
                 if self.det_idx >= DETAIL_CMDS.len() {
                     self.det_idx = 0;
-                    // 还没拿到 IPv4（模块刚重启 / PDP 尚未激活）时用较短间隔重试，拿到后恢复 12 秒
+                    // 还没拿到 IPv4（模块刚重启 / PDP 尚未激活）时用较短间隔重试，拿到后恢复 60 秒
                     let has_ip = self
                         .det_ipv4
                         .as_ref()
@@ -2131,7 +2196,7 @@ impl AtPanel {
                 ("IMSI".to_string(), imsi),
                 ("手机号".to_string(), phone),
             ],
-            note: "每 12 秒自动刷新 · 数据来自 AT+CPIN? / AT+ICCID / AT+CIMI / AT+CNUM".to_string(),
+            note: "随详情查询每 60 秒自动刷新 · 数据来自 AT+CPIN? / AT+ICCID / AT+CIMI / AT+CNUM".to_string(),
         }
     }
 
@@ -2209,8 +2274,45 @@ impl AtPanel {
         StatusTip {
             title: "信号 CSQ".to_string(),
             rows,
-            note: "信号强度每 3 秒刷新（AT+CSQ / AT+CESQ）· 射频温度每 12 秒刷新（AT+RFTEMPERATURE?）"
+            note: "信号强度每 10 秒刷新（AT+CSQ / AT+CESQ）· 射频温度每 20 秒刷新（AT+RFTEMPERATURE?）"
                 .to_string(),
+        }
+    }
+
+    /// 概览卡「电压 · 温度」的悬浮详情。
+    pub fn tooltip_vt(&self) -> StatusTip {
+        let connected = self.state == "connected";
+        let mut rows: Vec<(String, String)> = Vec::new();
+        let vbat = match self.det_vbat_mv {
+            Some(mv) if mv > 0 => format!("{:.3} V（{} mV）", mv as f64 / 1000.0, mv),
+            _ if connected => "等待查询 …".to_string(),
+            _ => "未连接".to_string(),
+        };
+        rows.push(("供电电压".to_string(), vbat));
+        let pct = match self.det_bat_pct {
+            Some(p) if p <= 100 => format!("{}%", p),
+            _ if connected => "—".to_string(),
+            _ => "未连接".to_string(),
+        };
+        let bcs = match self.det_bat_bcs {
+            Some(0) => "未接充电器",
+            Some(1) => "充电中",
+            Some(2) => "未充电",
+            Some(_) => "—",
+            None if connected => "等待查询 …",
+            None => "未连接",
+        };
+        rows.push(("电池电量".to_string(), format!("{}（{}）", pct, bcs)));
+        let temp = match self.det_temp {
+            Some(t) => format!("{:.2} ℃", t),
+            None if connected => "等待查询 …".to_string(),
+            None => "未连接".to_string(),
+        };
+        rows.push(("射频温度".to_string(), temp));
+        StatusTip {
+            title: "电压 · 温度".to_string(),
+            rows,
+            note: "电压 / 电池电量每 20 秒刷新（AT+CBC）· 射频温度每 20 秒刷新（AT+RFTEMPERATURE?）".to_string(),
         }
     }
 
@@ -2273,7 +2375,7 @@ impl AtPanel {
         StatusTip {
             title: "网络注册".to_string(),
             rows,
-            note: "注册状态每 3 秒刷新（含主动上报）· APN / IP / DNS / 时间每 12 秒刷新，未拿到 IP 时 4 秒重试 · 数据来自 AT+CEREG? / AT+CGCONTRDP / AT+CGPADDR / AT+CGDCONT? / *CGEV / AT+CCLK? / AT+EEMGINFO?".to_string(),
+            note: "注册状态每 10 秒刷新（含主动上报）· APN / IP / DNS / 时间每 60 秒刷新，未拿到 IP 时 8 秒重试 · 数据来自 AT+CEREG? / AT+CGCONTRDP / AT+CGPADDR / AT+CGDCONT? / *CGEV / AT+CCLK? / AT+EEMGINFO?".to_string(),
         }
     }
 
@@ -2331,7 +2433,7 @@ impl AtPanel {
         StatusTip {
             title: "运营商".to_string(),
             rows,
-            note: "获取到什么就显示什么 · 每 3 秒自动刷新 · 数据来自 AT+COPS?".to_string(),
+            note: "获取到什么就显示什么 · 每 10 秒自动刷新 · 数据来自 AT+COPS?".to_string(),
         }
     }
 
@@ -2527,7 +2629,7 @@ impl AtPanel {
                     self.poll_next = now_secs() + 0.1;
                     self.poll_inflight = None;
                     let msg = if self.chip_poll {
-                        "已开启状态自动轮询（每 3 秒查询，收发数据完整显示）"
+                        "已开启状态自动轮询（每 10 秒查询，收发数据完整显示）"
                     } else {
                         "已关闭状态自动轮询（仍解析手动查询结果）"
                     };
@@ -3181,6 +3283,16 @@ mod tests {
             .rows
             .iter()
             .any(|(k, v)| k == "射频温度" && v == "17.85 ℃"));
+        // AT+CBC（实测：+CBC: 1,65,3871 → 充电中、电量 65%、电压 3871 mV）
+        p.parse_status("+CBC: 1,65,3871");
+        assert_eq!(p.det_bat_bcs, Some(1));
+        assert_eq!(p.det_bat_pct, Some(65));
+        assert_eq!(p.det_vbat_mv, Some(3871));
+        assert!(p
+            .tooltip_vt()
+            .rows
+            .iter()
+            .any(|(k, v)| k == "供电电压" && v.contains("3.871 V")));
         // AT+EEMGINFO?
         p.parse_status("+EEMGINFO: 3, 2");
         assert_eq!(p.det_eem_raw, "3, 2");

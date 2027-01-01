@@ -345,6 +345,7 @@ impl DemoState {
             ),
             "AT+CREG=2" | "AT+CGREG=2" | "AT+CEREG=2" => (s(&["OK"]), delay, false),
             "AT+RFTEMPERATURE?" => (s(&["+RFTEMPERATURE: 17.85", "OK"]), delay, false),
+            "AT+CBC" => (s(&["+CBC: 1,65,3871", "OK"]), delay, false),
             "AT+EEMGINFO?" => (s(&["+EEMGINFO: 3, 2", "OK"]), delay, false),
             "AT+CCLK?" => (
                 s(&["+CCLK: \"26/12/26,21:02:41+32\"", "OK"]),
