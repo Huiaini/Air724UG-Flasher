@@ -1,5 +1,6 @@
 //! 二级弹窗：快捷指令 / 驱动帮助 / 开机信息 / 等待框 / 消息框 / 遮罩。
-use crate::at_panel::{map_oper, QuickCmd, QUICK_CMDS};
+use crate::at_panel::map_oper;
+use crate::models::{ModelId, QuickCmd};
 use crate::at_engine::now_secs;
 use crate::theme::*;
 use eframe::egui::{
@@ -12,6 +13,10 @@ pub struct QuickState {
     pub toast: Option<(String, f64)>,
     pub close_at: Option<f64>,
     pub btn_rect: Option<Rect>,
+    /// 快捷指令弹窗当前展示的机型（连接后随 AT+CGMM 认证结果自动切换，也可手动点选预览）
+    pub view_model: Option<ModelId>,
+    /// 上一次自动跟随的已认证机型（用于检测机型变化时自动切换）
+    pub last_auto: Option<ModelId>,
 }
 
 impl QuickState {
@@ -21,6 +26,8 @@ impl QuickState {
             toast: None,
             close_at: None,
             btn_rect: None,
+            view_model: None,
+            last_auto: None,
         }
     }
 }
@@ -70,7 +77,7 @@ pub fn close_x(ui: &mut Ui) -> bool {
 }
 
 // --------------------------------------------------------------------------- //
-// 快捷指令弹窗
+// 快捷指令弹窗（按机型认证结果自动切换该型号专属 AT 命令）
 // --------------------------------------------------------------------------- //
 pub fn quick_dialog(ctx: &egui::Context, at: &mut crate::at_panel::AtPanel, qs: &mut QuickState) {
     let now = now_secs();
@@ -87,9 +94,26 @@ pub fn quick_dialog(ctx: &egui::Context, at: &mut crate::at_panel::AtPanel, qs: 
         qs.close_at = None;
         return;
     }
-    let width = 540.0;
-    let rows = (QUICK_CMDS.len() + 1) / 2;
-    let est_h = 120.0 + rows as f32 * 50.0;
+    // 机型自动切换：AT+CGMM / AT^HVER 认证出型号后，自动展示该型号专属命令；
+    // 认证结果变化（换模组 / 重新连接）时再次自动跟随。
+    let detected = at.model();
+    if let Some(m) = detected {
+        if qs.last_auto != Some(m) {
+            qs.last_auto = Some(m);
+            qs.view_model = Some(m);
+        }
+    } else if qs.last_auto.is_some() {
+        qs.last_auto = None;
+    }
+    let view = qs
+        .view_model
+        .or(detected)
+        .unwrap_or(ModelId::Air724UG);
+    let cmds = view.quick_cmds();
+    let width = 664.0;
+    let cols = 3usize;
+    let rows = (cmds.len() + cols - 1) / cols;
+    let est_h = 196.0 + rows as f32 * 48.0;
     let screen = ctx.screen_rect();
     let (x, y) = if let Some(r) = qs.btn_rect {
         let mut x = r.right() - width - 22.0;
@@ -114,32 +138,125 @@ pub fn quick_dialog(ctx: &egui::Context, at: &mut crate::at_panel::AtPanel, qs: 
         .show(ctx, |ui| {
             ui.set_width(width);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("快捷指令").font(bold(FS11)).color(TEXT));
+                ui.label(
+                    egui::RichText::new(format!("快捷指令 · {} 专属", view.name()))
+                        .font(bold(FS11))
+                        .color(TEXT),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if close_x(ui) {
                         close_now = true;
                     }
                     ui.add_space(4.0);
                     ui.label(
-                        egui::RichText::new("点击命令复制 · 悬停查看详细用法与返回示例")
+                        egui::RichText::new("点击命令复制 · 悬停查看官方说明")
                             .font(font(FS8))
                             .color(MUTED),
                     );
                 });
             });
-            ui.add_space(8.0);
+            ui.add_space(6.0);
+            // 支持型号切换（已连接时自动跟随认证结果，也可手动预览其它型号）
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(egui::RichText::new("支持型号").font(font(FS8)).color(MUTED));
+                for m in ModelId::ALL {
+                    let selected = m == view;
+                    let (bg, fg, bd) = if selected {
+                        (ACCENT_SOFT, ACCENT, ACCENT)
+                    } else {
+                        (FIELD_BG, SUB, LINE)
+                    };
+                    let label = m.name();
+                    let w = text_w(ui, label, bold(FS8)) + 18.0;
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click());
+                    let p = ui.painter();
+                    p.rect_filled(rect, Rounding::same(11.0), bg);
+                    p.rect_stroke(rect, Rounding::same(11.0), Stroke::new(1.0, bd));
+                    let g = p.layout_no_wrap(label.to_string(), bold(FS8), fg);
+                    let pos = Pos2::new(
+                        rect.center().x - g.size().x * 0.5,
+                        rect.center().y - g.size().y * 0.5,
+                    );
+                    p.galley(pos, g, fg);
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        qs.view_model = Some(m);
+                    }
+                }
+            });
+            ui.add_space(5.0);
+            // 机型认证状态行：已连接显示认证摘要；未连接显示提示
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                match detected {
+                    Some(m) if m == view => {
+                        pill(ui, "● 已认证", GREEN_SOFT, GREEN, bold(FS8), 7.0, 2.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "当前机型 {} · {} · 已自动切换专属命令（{} 条）",
+                                m.name(),
+                                m.features(),
+                                cmds.len()
+                            ))
+                            .font(font(FS8))
+                            .color(SUB),
+                        );
+                    }
+                    Some(m) => {
+                        pill(ui, "● 已连接", GREEN_SOFT, GREEN, bold(FS8), 7.0, 2.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "已连接 {}，当前为手动预览 {}（{} 条专属命令）",
+                                m.name(),
+                                view.name(),
+                                cmds.len()
+                            ))
+                            .font(font(FS8))
+                            .color(SUB),
+                        );
+                    }
+                    None => {
+                        pill(ui, "○ 未认证", Color32::from_rgb(0xF1, 0xF3, 0xF8), MUTED, bold(FS8), 7.0, 2.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "连接后自动发送 AT+CGMM / AT^HVER 认证机型；当前预览 {} 专属命令（{} 条）",
+                                view.name(),
+                                cmds.len()
+                            ))
+                            .font(font(FS8))
+                            .color(SUB),
+                        );
+                    }
+                }
+            });
+            if detected.is_some() && detected == Some(view) {
+                let summary = at.cert_summary();
+                if !summary.is_empty() {
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new(format!("认证信息：{}", summary))
+                            .font(font(FS8))
+                            .color(MUTED),
+                    );
+                }
+            }
+            ui.add_space(7.0);
             let gap = 8.0;
-            let cell_w = ((width - gap) / 2.0).floor();
+            let cell_w = ((width - gap * (cols as f32 - 1.0)) / cols as f32).floor();
             for row in 0..rows {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(gap, 0.0);
-                    for col in 0..2 {
-                        let idx = row * 2 + col;
-                        if idx >= QUICK_CMDS.len() {
+                    for col in 0..cols {
+                        let idx = row * cols + col;
+                        if idx >= cmds.len() {
                             break;
                         }
-                        let qc = &QUICK_CMDS[idx];
-                        let resp = quick_cell(ui, qc, cell_w, 44.0).on_hover_ui(|ui| {
+                        let qc = &cmds[idx];
+                        let resp = quick_cell(ui, qc, cell_w, 42.0).on_hover_ui(|ui| {
                             ui.set_max_width(370.0);
                             ui.label(
                                 egui::RichText::new(format!("{}  ·  {}", qc.cmd, qc.brief))
@@ -197,8 +314,11 @@ pub fn quick_dialog(ctx: &egui::Context, at: &mut crate::at_panel::AtPanel, qs: 
             let (toast_text, toast_color) = match &qs.toast {
                 Some((t, until)) if now < *until => (t.clone(), GREEN),
                 _ => (
-                    "单击命令复制到剪贴板 · 鼠标悬停查看官方说明、返回示例与解析提示 · Esc 或点击窗外关闭"
-                        .to_string(),
+                    format!(
+                        "{} 专属命令（{} 条）· 单击复制 · 悬停查看官方说明与返回示例 · Esc 或点击窗外关闭",
+                        view.name(),
+                        cmds.len()
+                    ),
                     MUTED,
                 ),
             };
@@ -227,7 +347,34 @@ pub fn quick_dialog(ctx: &egui::Context, at: &mut crate::at_panel::AtPanel, qs: 
             }
         }
     }
-    let _ = at;
+}
+
+/// 超宽文本按像素宽度截断并追加省略号（避免快捷指令卡片文字被硬裁切）。
+fn fit_cell_text(ui: &Ui, text: &str, font_id: egui::FontId, max_w: f32) -> String {
+    let full = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font_id.clone(), SUB);
+    if full.size().x <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let cand: String = chars[..mid].iter().collect::<String>() + "…";
+        let w = ui
+            .painter()
+            .layout_no_wrap(cand, font_id.clone(), SUB)
+            .size()
+            .x;
+        if w <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    chars[..lo].iter().collect::<String>() + "…"
 }
 
 fn quick_cell(ui: &mut Ui, qc: &QuickCmd, w: f32, h: f32) -> egui::Response {
@@ -239,11 +386,14 @@ fn quick_cell(ui: &mut Ui, qc: &QuickCmd, w: f32, h: f32) -> egui::Response {
         let p = ui.painter();
         p.rect_filled(rect, Rounding::same(6.0), bg);
         p.rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0, bd));
-        let g = p.layout_no_wrap(qc.cmd.to_string(), mono_bold(FS10), ACCENT);
-        let pos = Pos2::new(rect.left() + 12.0, rect.top() + 7.0);
+        let p = p.with_clip_rect(rect.shrink(4.0));
+        let cmd_txt = fit_cell_text(ui, qc.cmd, mono_bold(FS10), w - 20.0);
+        let g = p.layout_no_wrap(cmd_txt, mono_bold(FS10), ACCENT);
+        let pos = Pos2::new(rect.left() + 10.0, rect.top() + 6.0);
         p.galley(pos, g, ACCENT);
-        let gd = p.layout_no_wrap(qc.brief.to_string(), font(FS8), SUB);
-        let posd = Pos2::new(rect.left() + 12.0, rect.top() + 25.0);
+        let brief_txt = fit_cell_text(ui, qc.brief, font(FS8), w - 20.0);
+        let gd = p.layout_no_wrap(brief_txt, font(FS8), SUB);
+        let posd = Pos2::new(rect.left() + 10.0, rect.top() + 24.0);
         p.galley(posd, gd, SUB);
     }
     if hovered {
@@ -976,7 +1126,7 @@ fn support_bullet(ui: &mut Ui, text: &str) {
 
 /// 「模块支持说明」弹窗：介绍支持的合宙展锐 8910 系列模组、支持条件与暂不支持的平台。
 /// 返回 true 表示用户关闭（点 × / 知道了 / Esc / Enter）。
-pub fn support_dialog(ctx: &egui::Context) -> bool {
+pub fn support_dialog(ctx: &egui::Context, current_model: Option<&'static str>) -> bool {
     let mut close = false;
     if ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter)) {
         close = true;
@@ -1011,6 +1161,17 @@ pub fn support_dialog(ctx: &egui::Context) -> bool {
                             8.0,
                             2.0,
                         );
+                        if let Some(m) = current_model {
+                            pill(
+                                ui,
+                                &format!("已认证：{}", m),
+                                GREEN_SOFT,
+                                GREEN,
+                                bold(FS8),
+                                8.0,
+                                2.0,
+                            );
+                        }
                     });
                     ui.label(
                         egui::RichText::new(format!(
@@ -1031,7 +1192,7 @@ pub fn support_dialog(ctx: &egui::Context) -> bool {
             });
             ui.add_space(8.0);
             let footer_h = 86.0;
-            let max_h = (screen_h - 190.0 - footer_h + 70.0).max(160.0);
+            let max_h = (screen_h - 190.0 - footer_h + 100.0).max(160.0);
             egui::ScrollArea::vertical()
                 .max_height(max_h)
                 .auto_shrink([false, true])

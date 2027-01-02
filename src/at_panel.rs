@@ -21,155 +21,17 @@ pub const EOLS: [(&str, &str); 4] = [
     ("LF  \\n", "\n"),
     ("无换行", ""),
 ];
-/// 快捷指令（全部取自合宙官方《上海合宙 Cat.1 模组(展锐 8910 平台系列) AT 命令手册》，适用于展锐 8910 系列模组）：
-/// 已剔除 4G Cat.1 纯 LTE 模组（如 Air724UG）用不上的 2G/GSM 指令（如 AT+CREG?）与 2G PDP 指令（AT+CGDCONT?）。
-pub struct QuickCmd {
-    pub cmd: &'static str,
-    /// 单元格第二行：一句话说明（含关键返回/取值）
-    pub brief: &'static str,
-    /// 悬停详细说明：官方功能描述
-    pub detail: &'static str,
-    /// 返回示例
-    pub sample: &'static str,
-    /// 使用提示 / 解析要点
-    pub tip: &'static str,
-}
+use crate::models::{self, ModelId};
 
-pub const QUICK_CMDS: [QuickCmd; 18] = [
-    QuickCmd {
-        cmd: "AT",
-        brief: "通讯测试：模块在线返回 OK",
-        detail: "测试串口通讯与波特率是否正常；模块在线时返回 OK，无响应请检查串口、波特率或供电。",
-        sample: "AT\nOK",
-        tip: "上电后先发 AT，确认模块在线再发其他指令",
-    },
-    QuickCmd {
-        cmd: "ATI",
-        brief: "产品信息：厂商 + 型号 + 固件版本",
-        detail: "查询产品信息，返回厂商与固件版本字符串，例如 AirM2M_Air724UG_V401874_LTE_AT。",
-        sample: "AirM2M_Air724UG_V401874_LTE_AT\nOK",
-        tip: "确认模块型号与 AT 固件版本",
-    },
-    QuickCmd {
-        cmd: "AT+CGMR",
-        brief: "软件版本标识（+CGMR: \"...\"）",
-        detail: "查询模块软件版本标识，返回带 +CGMR: 前缀的版本字符串，内容与 AT+VER 一致。",
-        sample: "+CGMR: \"AirM2M_Air724UG_V401874_LTE_AT\"\nOK",
-        tip: "排查/核对固件版本时使用",
-    },
-    QuickCmd {
-        cmd: "AT+CGSN",
-        brief: "设备 IMEI：15 位数字",
-        detail: "查询模块 IMEI（国际移动设备识别码），返回 15 位数字。",
-        sample: "359759002514931\nOK",
-        tip: "设备身份核对、物联网卡绑定常用",
-    },
-    QuickCmd {
-        cmd: "AT+CCID",
-        brief: "SIM 卡 ICCID：20 位卡号",
-        detail: "查询 SIM 卡 ICCID（集成电路卡识别码），一般 20 位；官方同时支持 AT+ICCID（返回带 +ICCID: 前缀）。",
-        sample: "89860117831003134201\nOK",
-        tip: "ICCID 是 SIM 卡唯一编号，不是手机号；未插卡会返回 ERROR",
-    },
-    QuickCmd {
-        cmd: "AT+CIMI",
-        brief: "用户识别码 IMSI：460 开头 15 位",
-        detail: "查询 IMSI（国际移动用户识别码），15 位数字，前 3 位 460 表示中国。",
-        sample: "460001841426414\nOK",
-        tip: "IMSI 存在 SIM 卡里，未插卡/未读卡会返回 ERROR",
-    },
-    QuickCmd {
-        cmd: "AT+CPIN?",
-        brief: "SIM 卡状态：READY 正常 / 未插卡报错",
-        detail: "查询 SIM 卡与 PIN 码状态：READY 卡正常；SIM PIN 需解锁；SIM REMOVED 未检测到卡；+CME ERROR: 10 表示未插卡。",
-        sample: "+CPIN: READY\nOK",
-        tip: "未插卡或接触不良常返回 +CME ERROR: 10",
-    },
-    QuickCmd {
-        cmd: "AT+CSQ",
-        brief: "信号强度：0~31 有效（99 未知），越大越好",
-        detail: "查询信号质量：+CSQ: <rssi>,<ber>；rssi 0~31 有效（31 最强，99 未知/无信号），ber 仅通话时有效。",
-        sample: "+CSQ: 19,99\nOK",
-        tip: "看 4G 具体 RSRP/RSRQ 请用 AT+CESQ",
-    },
-    QuickCmd {
-        cmd: "AT+CESQ",
-        brief: "扩展信号：RSRQ / RSRP 等 4G 指标",
-        detail: "查询扩展信号质量：+CESQ: <rxlev>,<ber>,<rscp>,<ecno>,<rsrq>,<rsrp>；4G 看最后两位（255 表示不可用）。",
-        sample: "+CESQ: 99,99,255,255,25,52\nOK",
-        tip: "rsrq 0~34、rsrp 0~97 为有效索引，数值越大信号越好",
-    },
-    QuickCmd {
-        cmd: "AT+CEREG?",
-        brief: "LTE 注册：0,1 本地 / 0,5 漫游",
-        detail: "查询 E-UTRAN(LTE) 网络注册状态：+CEREG: <n>,<stat>[,\"<tac>\",\"<ci>\",<AcT>]；stat 1 本地已注册、5 漫游、2 搜索中、3 被拒、0 未注册。",
-        sample: "+CEREG: 0,1\nOK",
-        tip: "展锐 8910 系列（如 Air724UG）是 4G Cat.1 纯 LTE 模组，驻网看 CEREG 即可",
-    },
-    QuickCmd {
-        cmd: "AT+CGATT?",
-        brief: "PS 域附着：1 已附着 / 0 未附着",
-        detail: "查询 GPRS/PS 域附着状态：+CGATT: 1 表示已附着数据网络，0 表示未附着。",
-        sample: "+CGATT: 1\nOK",
-        tip: "已注册但上不了网时，检查这里是否为 1",
-    },
-    QuickCmd {
-        cmd: "AT+COPS?",
-        brief: "当前运营商：MCC+MNC 或名称",
-        detail: "查询当前注册的运营商：+COPS: <mode>,<format>,\"<oper>\",<AcT>；format=2 返回数字 MCC+MNC（如 46000 中国移动），AcT=7 表示 E-UTRAN(4G)。",
-        sample: "+COPS: 0,2,\"46000\",7\nOK",
-        tip: "46000/46002/46004/46007/46008 移动；46001/46006/46009 联通；46003/46005/46011 电信",
-    },
-    QuickCmd {
-        cmd: "AT^SYSINFO",
-        brief: "系统综合状态：服务 / 网络模式 / SIM 状态",
-        detail: "查询系统信息：^SYSINFO: <srv_status>,<srv_domain>,<roam>,<sys_mode>,<sim_state>,<sub_mode>；sys_mode 17=LTE，sim_state 1=有效、255=未插卡或 PIN 未解锁。",
-        sample: "^SYSINFO: 2,3,0,17,1,7\nOK",
-        tip: "一条命令快速判断是否驻网（17=LTE）与 SIM 是否有效",
-    },
-    QuickCmd {
-        cmd: "AT+CGCONTRDP",
-        brief: "当前 APN、分配的 IP 与 DNS",
-        detail: "查询当前已激活承载的上下文参数：+CGCONTRDP: <cid>,<bearer>,\"<apn>\",\"<local IP>\",\"<subnet>\",\"<gateway>\",\"<DNS1>\",\"<DNS2>\"...",
-        sample: "+CGCONTRDP: 1,5,\"CMNET\",\"10.12.34.56\",\"0.0.0.0\",\"10.12.34.1\",\"211.136.17.107\",\"211.136.20.203\"\nOK",
-        tip: "需已激活数据承载（能上网）才有内容；看实际 APN/IP 比 AT+CGDCONT? 更实用",
-    },
-    QuickCmd {
-        cmd: "AT*I",
-        brief: "一键查询：厂商/型号/版本/IMEI/ICCID/IMSI",
-        detail: "一次返回模块全部身份信息：Manufacturer、Model、Revision、ATVer、HWVer、Buildtime、IMEI、ICCID、IMSI。",
-        sample: "Manufacturer: AirM2M\nModel: Air724UG\nRevision: AirM2M_Air724UG_V670_LTE_AT\nIMEI: 866714043071637\n...\nOK",
-        tip: "出厂检验/登记设备信息最省事",
-    },
-    QuickCmd {
-        cmd: "ATE0",
-        brief: "关闭命令回显：只返回结果",
-        detail: "关闭命令回显：发送指令后模块不再原样回显指令内容，只返回结果，适合 MCU/脚本解析。",
-        sample: "ATE0\nOK",
-        tip: "MCU/脚本自动发指令前建议先发 ATE0",
-    },
-    QuickCmd {
-        cmd: "ATE1",
-        brief: "打开命令回显：原样显示发送的指令",
-        detail: "打开命令回显（默认状态）：发送的指令会原样回显在返回中，便于人工调试。",
-        sample: "ATE1\nOK",
-        tip: "人工调试时打开，MCU 解析时关闭",
-    },
-    QuickCmd {
-        cmd: "AT+RESET",
-        brief: "重启模块：返回 OK 后重新开机",
-        detail: "重启模块；返回 OK 后模块重新启动，会短暂掉线并自动重连，重启后等待 2~5 秒再发 AT。",
-        sample: "AT+RESET\nOK",
-        tip: "重启期间串口可能短暂断开，等待自动重连即可",
-    },
-];
-
-pub const POLL_CMDS: [(&str, &str); 5] = [
-    ("AT+CPIN?", "+CPIN:"),
-    ("AT+CSQ", "+CSQ:"),
-    ("AT+CESQ", "+CESQ:"),
-    ("AT+CEREG?", "+CEREG:"),
-    ("AT+COPS?", "+COPS:"),
+/// 连接后先发一次的初始化 / 机型认证指令（对齐官方工具：开启带 TAC / 小区 ID 的注册主动上报，
+/// 并通过官方 AT+CGMM + AT^HVER 完成机型认证，随后自动切换该型号专属命令与轮询）。
+pub const INIT_CMDS: [&str; 6] = [
+    "AT+CREG=2",
+    "AT+CGREG=2",
+    "AT+CEREG=2",
+    "AT+EEMOPT=1",
+    "AT+CGMM",
+    "AT^HVER",
 ];
 pub const POLL_INTERVAL: f64 = 10.0;
 /// 供电电压 / 射频温度查询：变化较慢，独立慢速轮询（每 VT_INTERVAL 秒一轮），不占用主轮询节奏。
@@ -178,8 +40,6 @@ pub const VT_CMDS: [(&str, &str); 2] = [
     ("AT+RFTEMPERATURE?", "+RFTEMPERATURE:"),
 ];
 pub const VT_INTERVAL: f64 = 20.0;
-/// 连接后先发一次的初始化指令（对齐官方工具：开启带 TAC/小区 ID 的注册主动上报）
-pub const INIT_CMDS: [&str; 3] = ["AT+CREG=2", "AT+CGREG=2", "AT+CEREG=2"];
 /// 状态栏悬浮详情的补充查询（与官方工具刷新参数对齐：ICCID / 本机号码 / 承载上下文（APN + 完整
 /// IPv4/IPv6 + DNS，AT+CGCONTRDP）/ 网络 IP / IMSI / PDP 上下文 / 模块时间 / 扩展网络信息），每 60 秒顺带查询一轮
 pub const DETAIL_CMDS: [(&str, &str); 8] = [
@@ -684,6 +544,12 @@ pub struct AtPanel {
     pub sel: Option<usize>,
     pub state: String,
     pub fw: String,
+    /// 机型认证结果（AT+CGMM 识别，缺失时回退固件版本串识别）
+    pub model_id: Option<ModelId>,
+    /// AT+CGMM 原始返回（例如 "Air724UG"）
+    pub model_raw: String,
+    /// AT^HVER 返回的平台硬件版本（例如 "RDA8910"）
+    pub hw_platform: String,
     pub stats: [(&'static str, String, Color32); 4],
     pub baud_idx: usize,
     pub eol_idx: usize,
@@ -783,6 +649,9 @@ impl AtPanel {
             sel: None,
             state: "idle".to_string(),
             fw: String::new(),
+            model_id: None,
+            model_raw: String::new(),
+            hw_platform: String::new(),
             stats: [
                 ("sim", "—".to_string(), DIM),
                 ("sig", "—".to_string(), DIM),
@@ -879,6 +748,37 @@ impl AtPanel {
         self.selected_port().map(|p| p.device.clone())
     }
 
+    /// 机型认证结果：优先 AT+CGMM 的返回，缺失时回退固件版本字符串识别。
+    pub fn model(&self) -> Option<ModelId> {
+        self.model_id.or_else(|| models::detect_model_id(&self.fw))
+    }
+
+    pub fn model_name(&self) -> Option<&'static str> {
+        self.model().map(|m| m.name())
+    }
+
+    /// 机型认证是否通过（识别到受支持型号）
+    pub fn model_certified(&self) -> bool {
+        self.model().is_some()
+    }
+
+    /// 机型认证摘要（用于悬浮提示 / 快捷指令弹窗）
+    pub fn cert_summary(&self) -> String {
+        match self.model() {
+            Some(m) => {
+                let mut s = format!("{}（{}）", m.name(), m.features());
+                if !self.hw_platform.is_empty() {
+                    s.push_str(&format!(" · 平台 {}", self.hw_platform));
+                }
+                if !self.fw.is_empty() {
+                    s.push_str(&format!(" · 固件 {}", self.fw));
+                }
+                s
+            }
+            None => "未识别到受支持机型".to_string(),
+        }
+    }
+
     pub fn select_device(&mut self, device: &str) -> bool {
         for (i, p) in self.ports.iter().enumerate() {
             if p.device == device {
@@ -917,6 +817,9 @@ impl AtPanel {
     fn reset_status(&mut self) {
         self.creg = None;
         self.cereg = None;
+        self.model_id = None;
+        self.model_raw.clear();
+        self.hw_platform.clear();
         self.det_cpin = None;
         self.det_iccid = None;
         self.det_phone = None;
@@ -1312,6 +1215,27 @@ impl AtPanel {
 
     fn parse_status(&mut self, s: &str) {
         let low = s.to_lowercase();
+        // ---- 机型认证：AT+CGMM（官方 2.2 查询模块型号，如 +CGMM: "Air724UG"）
+        if low.starts_with("+cgmm:") {
+            let rest = s[6..].trim().trim_matches('"').trim();
+            if !rest.is_empty() {
+                self.model_raw = rest.to_string();
+                if let Some(m) = models::detect_model_id(rest) {
+                    self.model_id = Some(m);
+                } else if self.model_id.is_none() {
+                    self.model_id = models::detect_model_id(&self.fw);
+                }
+            }
+            return;
+        }
+        // ---- 机型认证：AT^HVER（官方 2.9 查询平台硬件版本，如 ^HVER: RDA8910）
+        if low.starts_with("^hver:") {
+            let rest = s[6..].trim();
+            if !rest.is_empty() {
+                self.hw_platform = rest.to_string();
+            }
+            return;
+        }
         if low.starts_with("+cgmr:") {
             let v = s[6..].trim().to_string();
             self.set_fw(&v);
@@ -1754,6 +1678,9 @@ impl AtPanel {
         let text = text.trim();
         if !text.is_empty() && text != self.fw {
             self.fw = text.to_string();
+            if self.model_id.is_none() {
+                self.model_id = models::detect_model_id(text);
+            }
         }
     }
 
@@ -1969,7 +1896,8 @@ impl AtPanel {
             }
             return;
         }
-        if self.poll_idx >= POLL_CMDS.len() {
+        let poll_cmds = models::poll_cmds(self.model());
+        if self.poll_idx >= poll_cmds.len() {
             // 电压 / 温度慢速轮询：每 VT_INTERVAL 秒连发 AT+CBC 与 AT+RFTEMPERATURE?，不增加主轮询负担
             if now >= self.vt_poll_next && self.vt_idx < VT_CMDS.len() {
                 let (cmd, prefix) = VT_CMDS[self.vt_idx];
@@ -2024,7 +1952,7 @@ impl AtPanel {
             self.poll_next = now + POLL_INTERVAL;
             return;
         }
-        let (cmd, prefix) = POLL_CMDS[self.poll_idx];
+        let (cmd, prefix) = poll_cmds[self.poll_idx];
         self.poll_idx += 1;
         let payload = format!("{}{}", cmd, self.eol());
         // 与手动发送一致：轮询指令同样产生 TX 行并计入 TX 字节，实时数据完整可见

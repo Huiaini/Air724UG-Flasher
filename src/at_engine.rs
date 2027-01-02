@@ -276,7 +276,15 @@ impl DemoState {
                 false,
             ),
             "AT+CGMI" => (s(&["+CGMI: \"AirM2M\"", "OK"]), delay, false),
-            "AT+CGMM" => (s(&["+CGMM: \"Air724UG\"", "OK"]), delay, false),
+            "AT+CGMM" => {
+                // 演示模式默认 Air724UG；可用环境变量 LUAT8910_DEMO_MODEL 模拟其它支持型号（测试机型自动切换）
+                let m = std::env::var("LUAT8910_DEMO_MODEL").unwrap_or_else(|_| "Air724UG".to_string());
+                (
+                    vec![format!("+CGMM: \"{}\"", m.trim()), "OK".to_string()],
+                    delay,
+                    false,
+                )
+            }
             "AT+VER" => (
                 s(&["AirM2M_Air724UG_V401874_LTE_AT", "OK"]),
                 delay,
@@ -346,6 +354,7 @@ impl DemoState {
             "AT+CREG=2" | "AT+CGREG=2" | "AT+CEREG=2" => (s(&["OK"]), delay, false),
             "AT+RFTEMPERATURE?" => (s(&["+RFTEMPERATURE: 17.85", "OK"]), delay, false),
             "AT+CBC" => (s(&["+CBC: 1,65,3871", "OK"]), delay, false),
+            "AT+EEMOPT=1" => (s(&["OK"]), delay, false),
             "AT+EEMGINFO?" => (s(&["+EEMGINFO: 3, 2", "OK"]), delay, false),
             "AT+CCLK?" => (
                 s(&["+CCLK: \"26/12/26,21:02:41+32\"", "OK"]),

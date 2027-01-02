@@ -560,6 +560,8 @@ pub struct UpdateInfo {
     pub url: String,
     pub sha256: String,
     pub notes: String,
+    /// 更新包大小（GitHub Release 资产 size / 清单 size 字段；下载时作为 Content-Length 缺失的兜底）
+    pub size: Option<u64>,
 }
 
 pub fn channel_label(ch: &str) -> &'static str {
@@ -748,11 +750,13 @@ fn parse_manifest(bytes: &[u8], channel: &str, manifest_src: &str) -> Result<Opt
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    let size = entry.get("size").and_then(|x| x.as_u64());
     Ok(Some(UpdateInfo {
         version,
         url,
         sha256,
         notes,
+        size,
     }))
 }
 
@@ -972,11 +976,13 @@ fn parse_github_releases(
         }
     }
     let notes = markdown_to_text(rel.get("body").and_then(|x| x.as_str()).unwrap_or(""));
+    let size = asset.get("size").and_then(|x| x.as_u64());
     Ok(Some(UpdateInfo {
         version: ver,
         url,
         sha256,
         notes,
+        size,
     }))
 }
 
@@ -1257,6 +1263,7 @@ fn parse_github_atom(
         url,
         sha256,
         notes,
+        size: None,
     }))
 }
 
@@ -1307,7 +1314,8 @@ pub fn download_to(
         out.flush().map_err(|e| format!("写入暂存文件失败：{}", e))?;
     } else {
         let mut file = fs::File::create(&dst).map_err(|e| format!("无法写入暂存文件：{}", e))?;
-        let total = Cell::new(None::<u64>);
+        // 优先使用响应头 Content-Length；重定向/分块传输拿不到时用 GitHub Release 资产 size 兜底
+        let total = Cell::new(info.size);
         let mut done = 0u64;
         let res = http_fetch(
             &info.url,
@@ -1319,7 +1327,11 @@ pub fn download_to(
                 Ok(())
             },
             &mut |t| {
-                total.set(t);
+                if let Some(v) = t {
+                    if v > 0 {
+                        total.set(Some(v));
+                    }
+                }
             },
         );
         if let Err(e) = res {
@@ -1995,12 +2007,13 @@ fn encode_path(path: &str) -> String {
 }
 
 /// GET 下载：分块回调 sink，on_total 在拿到 Content-Length 时回调（未知为 None）。
+/// 手动跟随 3xx 重定向：GitHub Release 资产会 302 到 release-assets.githubusercontent.com，
+/// 302 响应的 Content-Length 为 0，只有最终 200 响应的 Content-Length 才是真实文件大小。
 fn http_fetch(
     url: &str,
     sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
     on_total: &mut dyn FnMut(Option<u64>),
 ) -> Result<(), String> {
-    let (tls, host, port, path) = parse_url(url)?;
     let agent = wide(&format!("{}/{}", ASSET_PREFIX, APP_VERSION));
     let mut session = unsafe { WinHttpOpen(agent.as_ptr(), 4, std::ptr::null(), std::ptr::null(), 0) };
     if session.is_null() {
@@ -2013,100 +2026,199 @@ fn http_fetch(
     unsafe {
         WinHttpSetTimeouts(session.0, 10_000, 10_000, 20_000, 20_000);
     }
-    let host_w = wide(&host);
-    let conn = unsafe { WinHttpConnect(session.0, host_w.as_ptr(), port, 0) };
-    if conn.is_null() {
-        return Err(format!("无法连接服务器 {}:{}", host, port));
+    let mut current = url.to_string();
+    for _hop in 0..6 {
+        let (tls, host, port, path) = parse_url(&current)?;
+        let host_w = wide(&host);
+        let conn = unsafe { WinHttpConnect(session.0, host_w.as_ptr(), port, 0) };
+        if conn.is_null() {
+            return Err(format!("无法连接服务器 {}:{}", host, port));
+        }
+        let conn = WinHandle(conn);
+        let verb = wide("GET");
+        let obj = wide(&path);
+        let flags = if tls { 0x0080_0000u32 } else { 0 }; // WINHTTP_FLAG_SECURE
+        let req = unsafe {
+            WinHttpOpenRequest(
+                conn.0,
+                verb.as_ptr(),
+                obj.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                flags,
+            )
+        };
+        if req.is_null() {
+            return Err("无法创建 HTTP 请求".to_string());
+        }
+        let req = WinHandle(req);
+        // 禁止 WinHTTP 自动重定向（WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW = 0），
+        // 由本函数手动跟随并读取最终响应的 Content-Length。
+        let mut policy: u32 = 0;
+        unsafe {
+            WinHttpSetOption(req.0, 88, &mut policy as *mut u32 as *mut c_void, 4);
+        }
+        if unsafe { WinHttpSendRequest(req.0, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) } == 0 {
+            return Err(format!("请求失败：无法连接 {}:{}", host, port));
+        }
+        if unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) } == 0 {
+            return Err(format!("请求失败：{} 未响应", host));
+        }
+        let status = query_status_code(req.0);
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(loc) = query_location(req.0) {
+                current = resolve_redirect(&current, &loc);
+                continue;
+            }
+            return Err(format!("服务器返回 HTTP {}（缺少跳转地址）", status));
+        }
+        if status != 200 {
+            return Err(format!("服务器返回 HTTP {}", status));
+        }
+        let clen = query_content_length(req.0);
+        on_total(clen);
+
+        let mut buf = vec![0u8; 128 * 1024];
+        loop {
+            let mut got: u32 = 0;
+            let ok = unsafe {
+                WinHttpReadData(
+                    req.0,
+                    buf.as_mut_ptr() as *mut c_void,
+                    buf.len() as u32,
+                    &mut got,
+                )
+            };
+            if ok == 0 {
+                return Err("下载中断：读取数据失败".to_string());
+            }
+            if got == 0 {
+                break;
+            }
+            sink(&buf[..got as usize])?;
+        }
+        return Ok(());
     }
-    let conn = WinHandle(conn);
-    let verb = wide("GET");
-    let obj = wide(&path);
-    let flags = if tls { 0x0080_0000u32 } else { 0 }; // WINHTTP_FLAG_SECURE
-    let req = unsafe {
-        WinHttpOpenRequest(
-            conn.0,
-            verb.as_ptr(),
-            obj.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            std::ptr::null(),
-            flags,
-        )
-    };
-    if req.is_null() {
-        return Err("无法创建 HTTP 请求".to_string());
-    }
-    let req = WinHandle(req);
-    // 跟随重定向（WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS）
-    let mut policy: u32 = 3;
-    unsafe {
-        WinHttpSetOption(
-            req.0,
-            88,
-            &mut policy as *mut u32 as *mut c_void,
-            4,
-        );
-    }
-    if unsafe { WinHttpSendRequest(req.0, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) } == 0 {
-        return Err(format!("请求失败：无法连接 {}:{}", host, port));
-    }
-    if unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) } == 0 {
-        return Err(format!("请求失败：{} 未响应", host));
-    }
+    Err("重定向次数过多".to_string())
+}
+
+fn query_status_code(req: *mut c_void) -> u32 {
     let mut status: u32 = 0;
     let mut len: u32 = 4;
     let ok = unsafe {
         WinHttpQueryHeaders(
-            req.0,
-            0x2000_0000 | 19, // STATUS_CODE | NUMBER
+            req,
+            0x2000_0000 | 19, // WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER
             std::ptr::null(),
             &mut status as *mut u32 as *mut c_void,
             &mut len,
             std::ptr::null_mut(),
         )
     };
-    if ok == 0 || status != 200 {
-        return Err(format!("服务器返回 HTTP {}", if ok == 0 { 0 } else { status }));
+    if ok == 0 {
+        0
+    } else {
+        status
     }
-    // WINHTTP_QUERY_CONTENT_LENGTH = 5（注意不是 2，2 是 CONTENT_TRANSFER_ENCODING，会查不到导致总大小未知）
-    let mut clen: u32 = 0;
-    let mut len2: u32 = 4;
-    let ok_len = unsafe {
+}
+
+fn query_location(req: *mut c_void) -> Option<String> {
+    let mut buf = vec![0u16; 4096];
+    let mut len: u32 = (buf.len() * 2) as u32;
+    let ok = unsafe {
         WinHttpQueryHeaders(
-            req.0,
-            0x2000_0000 | 5, // CONTENT_LENGTH | NUMBER
+            req,
+            33, // WINHTTP_QUERY_LOCATION
+            std::ptr::null(),
+            buf.as_mut_ptr() as *mut c_void,
+            &mut len,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || len < 2 {
+        return None;
+    }
+    let n = ((len as usize) / 2).min(buf.len());
+    let s = String::from_utf16_lossy(&buf[..n])
+        .trim_matches('\0')
+        .trim()
+        .to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+/// 读取响应头 Content-Length：先按 32 位数值读取，失败时回退读取原始字符串头再解析。
+fn query_content_length(req: *mut c_void) -> Option<u64> {
+    let mut clen: u32 = 0;
+    let mut len: u32 = 4;
+    let ok = unsafe {
+        WinHttpQueryHeaders(
+            req,
+            0x2000_0000 | 5, // WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER
             std::ptr::null(),
             &mut clen as *mut u32 as *mut c_void,
+            &mut len,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 && clen > 0 {
+        return Some(clen as u64);
+    }
+    let mut buf = [0u16; 64];
+    let mut len2: u32 = (buf.len() * 2) as u32;
+    let ok2 = unsafe {
+        WinHttpQueryHeaders(
+            req,
+            5, // WINHTTP_QUERY_CONTENT_LENGTH（原始字符串）
+            std::ptr::null(),
+            buf.as_mut_ptr() as *mut c_void,
             &mut len2,
             std::ptr::null_mut(),
         )
     };
-    on_total(if ok_len != 0 && clen > 0 {
-        Some(clen as u64)
-    } else {
-        None
-    });
-
-    let mut buf = vec![0u8; 128 * 1024];
-    loop {
-        let mut got: u32 = 0;
-        let ok = unsafe {
-            WinHttpReadData(
-                req.0,
-                buf.as_mut_ptr() as *mut c_void,
-                buf.len() as u32,
-                &mut got,
-            )
-        };
-        if ok == 0 {
-            return Err("下载中断：读取数据失败".to_string());
+    if ok2 != 0 && len2 >= 2 {
+        let n = ((len2 as usize) / 2).min(buf.len());
+        let s = String::from_utf16_lossy(&buf[..n]);
+        if let Ok(v) = s.trim_matches('\0').trim().parse::<u64>() {
+            if v > 0 {
+                return Some(v);
+            }
         }
-        if got == 0 {
-            break;
-        }
-        sink(&buf[..got as usize])?;
     }
-    Ok(())
+    None
+}
+
+/// 解析重定向 Location（支持绝对地址、协议相对、站点根路径与相对路径）。
+fn resolve_redirect(base: &str, loc: &str) -> String {
+    let loc = loc.trim();
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        return loc.to_string();
+    }
+    let Ok((tls, host, port, path)) = parse_url(base) else {
+        return loc.to_string();
+    };
+    let scheme = if tls { "https" } else { "http" };
+    let default_port = if tls { 443 } else { 80 };
+    let hostport = if port == default_port {
+        host.clone()
+    } else {
+        format!("{}:{}", host, port)
+    };
+    if let Some(rest) = loc.strip_prefix("//") {
+        return format!("{}://{}", scheme, rest);
+    }
+    if loc.starts_with('/') {
+        return format!("{}://{}{}", scheme, hostport, loc);
+    }
+    let base_dir = match path.rfind('/') {
+        Some(i) => &path[..=i],
+        None => "/",
+    };
+    format!("{}://{}{}{}", scheme, hostport, base_dir, loc)
 }
 
 fn read_url_bytes(url: &str, max: usize) -> Result<Vec<u8>, String> {
@@ -2158,6 +2270,20 @@ mod tests {
       },
       { "tag_name": "v1.9.9", "draft": true, "prerelease": false, "assets": [] }
     ]"###;
+
+    #[test]
+    fn manifest_size_and_github_size() {
+        let mf = r#"{"stable":{"version":"9.9.9","url":"https://example.com/a.exe","sha256":"","notes":"x","size":16065024}}"#;
+        let info = parse_manifest(mf.as_bytes(), "stable", r"C://update//manifest.json")
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.size, Some(16065024));
+        let gh = r#"[{"tag_name":"v9.9.9","draft":false,"prerelease":false,"body":"x","assets":[{"name":"Luat8910-Flasher-v9.9.9.exe","browser_download_url":"https://example.com/a.exe","size":123456,"digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}]"#;
+        let gi = parse_github_releases(gh.as_bytes(), "stable", "1.4.3")
+            .unwrap()
+            .unwrap();
+        assert_eq!(gi.size, Some(123456));
+    }
 
     #[test]
     fn github_source_variants() {

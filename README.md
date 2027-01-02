@@ -16,15 +16,18 @@
 
 ### 支持的模组（展锐 8910 平台）
 
-| 型号 | 说明 |
-| --- | --- |
-| Air724UG | 经典 Cat.1 模组（展锐 UIS8910DM，24×24 mm） |
-| Air720UG / Air720UH | Cat.1，兼容 Cat.4 经典封装 |
-| Air722UG | 小尺寸 LGA 封装 Cat.1 |
-| Air820UG | Cat.1 + GNSS 定位二合一 |
-| Air795UG | 全球通 4G + 2G（展锐 8910） |
+| 型号 | 说明 | 专属 AT 命令要点 |
+| --- | --- | --- |
+| Air724UG | 经典 Cat.1 模组（展锐 UIS8910DM，24×24 mm，4G 单模） | VoLTE（`AT+SETVOLTE` / `AT+CIREG`）、`AT+CTEC`、工程模式 `AT+EEMGINFO?` |
+| Air720UG | Cat.1，兼容 Cat.4 经典封装（4G 单模） | VoLTE、`AT+SIMCROSS`、`AT*SECUREBOOT`、`AT+CTEC` |
+| Air720UH | Cat.1，兼容 Cat.4 经典封装（4G + 2G 双模） | `AT+CREG?` / `AT+CGREG?`、`AT^SYSCONFIG`、`AT^SYSINFO` |
+| Air722UG | 小尺寸 LGA 封装 Cat.1（国内全网通） | VoLTE、`AT+CTEC`、`AT+CADC`、`AT+CNETLIGHT` |
+| Air820UG | Cat.1 + GNSS 定位二合一 | `AT+CGNSPWR` / `AT+CGNSINF` / `AT+CGNSTST` / `AT+CGNSVER` |
+| Air795UG | 全球通 4G + 2G（展锐 8910） | `AT+CREG?` / `AT+CGREG?`、`AT^SYSCONFIG`、`AT^SYSINFO` |
 
 支持条件：模组为展锐 8910 平台、运行 LuatOS / 合宙 AT 固件；AT 口发送 `AT*DOWNLOAD=1` 后能进入下载模式（设备管理器出现 `SPRD U2S Diag` 下载口）；使用与模组型号匹配的 `.pac` 固件。
+
+**机型认证与专属命令**：连接后软件自动发送官方 `AT+CGMM`（查询模块型号）与 `AT^HVER`（查询平台硬件版本）完成机型认证，概览卡直接显示认证型号（如 `Air724UG`），支持说明与快捷指令弹窗显示「已认证：型号」；快捷指令按认证机型**自动切换**为该型号专属命令（每型号 24 条，依据官方《上海合宙 Cat.1 模组(展锐 8910 平台系列) AT 命令手册 V1.1.4》整理），未连接时可点击型号标签预览各型号专属命令。
 
 ### 暂不支持的平台
 
@@ -59,7 +62,7 @@
 
 ### AT 实时终端
 - SecureCRT 风格深色终端，自动轮询并完整显示收发数据流（指令、回显、状态行、URC）
-- 快捷指令面板：按合宙官方展锐 8910 系列 AT 手册整理的常用指令，两行显示（命令 + 说明），悬停查看官方说明与返回示例，点击复制
+- 快捷指令面板：按机型认证结果自动切换当前型号专属 AT 命令（Air724UG / Air720UG / Air720UH / Air722UG / Air820UG / Air795UG 各 24 条，依据官方 AT 命令手册 V1.1.4 整理），三列显示（命令 + 说明），悬停查看官方说明、返回示例与提示，点击复制；未连接可点型号标签预览
 - 状态栏设备概览：SIM 卡、信号 CSQ、网络注册、运营商、供电电压与射频温度（彩色粗体文字，电压偏低/温度过高自动变色；状态每 10 秒、电压温度每 20 秒刷新，详情每 60 秒刷新），悬停显示详情（ICCID / IMSI / 手机号、RSRP / RSRQ、TAC / 小区 ID、完整 IPv4 / IPv6 与 DNS、接入技术、电压 mV / 电量 / 充电状态等）
 - LuatOS 脚本日志：自动打开模块的 `user_log` 口（921600 8N1），`log.info / log.warn / log.error` 等输出以「LOG ←」前缀实时显示，按级别着色，不污染 AT 状态解析
 - 支持暂停缓存、清屏、复制全部、保存日志；AT 日志自动落盘 `logs/at_*.log`

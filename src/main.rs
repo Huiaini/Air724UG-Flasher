@@ -10,6 +10,7 @@ mod engine;
 mod firmware;
 mod flash_panel;
 mod meta;
+mod models;
 mod notice;
 mod ports;
 mod settings;

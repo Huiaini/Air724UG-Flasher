@@ -8,7 +8,7 @@ use crate::dialogs::{
 use crate::engine::{do_install_driver, query_device_info};
 use crate::flash_panel::{FlashActions, FlashPanel};
 use crate::meta::{self, APP_TITLE};
-use crate::ports::{comports, detect_model, is_at_port, start_port_watcher, PortKind};
+use crate::ports::{comports, is_at_port, start_port_watcher, PortKind};
 use crate::settings::{load_settings, save_settings, Settings};
 use crate::theme::*;
 use crate::update::{self, UpdateInfo};
@@ -1016,13 +1016,26 @@ impl App {
                     let sep_w = 1.0;
                     let row_h = 54.0;
                     let pill_txt = if connected { "● 已连接" } else { "○ 未连接" };
-                    // 连接后直接显示检测到的模组型号（识别不到时显示通用名称）
+                    // 连接后显示机型认证结果（AT+CGMM 识别，缺失时回退固件版本串；未识别显示通用名称）
                     let brand_txt: String = if connected {
-                        detect_model(&self.at.fw)
+                        self.at
+                            .model_name()
                             .unwrap_or(meta::APP_BRAND)
                             .to_string()
                     } else {
                         meta::APP_BRAND.to_string()
+                    };
+                    let brand_hover = if connected {
+                        if self.at.model_certified() {
+                            format!(
+                                "机型认证：{}\n点击查看模块支持说明",
+                                self.at.cert_summary()
+                            )
+                        } else {
+                            "正在机型认证（AT+CGMM / AT^HVER）…\n点击查看模块支持说明".to_string()
+                        }
+                    } else {
+                        "点击查看模块支持说明".to_string()
                     };
                     let title_w = text_w(ui, &brand_txt, bold(FS13));
                     let pill_w = text_w(ui, pill_txt, bold(FS8)) + 16.0;
@@ -1067,7 +1080,7 @@ impl App {
                                                 .sense(Sense::click()),
                                             )
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text("点击查看模块支持说明");
+                                            .on_hover_text(&brand_hover);
                                         if brand_resp.clicked() {
                                             self.support_intro_open = true;
                                         }
@@ -1224,7 +1237,8 @@ impl App {
         self.upd_rx = Some(rx);
         self.upd_busy = true;
         self.upd_downloading = true;
-        self.upd_progress = (0, None);
+        // 已知更新包大小时立即显示总大小与 0% 进度，避免连接/重定向阶段短暂显示「已下载 0.0 MB」
+        self.upd_progress = (0, info.size);
         self.upd_msg = format!("正在下载 v{}…", info.version);
         self.upd_msg_kind = 1;
         let dir = update::stage_dir();
@@ -1940,6 +1954,7 @@ impl App {
                         }
                     }
                 });
+                let upd_area_top = ui.cursor().min;
                 if self.upd_downloading {
                     ui.add_space(6.0);
                     let (done, total) = self.upd_progress;
@@ -1959,10 +1974,9 @@ impl App {
                         _ => 0.0,
                     };
                     ui.add_space(3.0);
-                    let (rect, _) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width().max(160.0), 6.0),
-                        Sense::hover(),
-                    );
+                    let bar_w = ui.available_width().clamp(120.0, 380.0);
+                    let (rect, _) =
+                        ui.allocate_exact_size(Vec2::new(bar_w, 6.0), Sense::hover());
                     let p = ui.painter();
                     p.rect_filled(rect, Rounding::same(3.0), LINE);
                     if total.map_or(false, |t| t > 0) {
@@ -2004,6 +2018,7 @@ impl App {
                         .wrap(),
                     );
                 }
+                let upd_area_bottom = ui.cursor().min;
                 if let Some(info) = &self.upd_info {
                     if !info.notes.trim().is_empty() {
                         ui.add_space(4.0);
@@ -2045,9 +2060,14 @@ impl App {
                         .wrap(),
                     );
                 }
-                // 检查/下载更新期间把更新状态与进度条滚动到可见区域（内容较长时默认会被裁在滚动区下方）
+                // 检查/下载更新期间把「进度条 + 状态文字」精确滚动到可见区域（只滚到进度块本身，
+                // 避免滚到整个设置内容底部后进度条反而被上方内容挤出视野）
                 if self.upd_busy || self.upd_downloading {
-                    ui.scroll_to_rect(ui.min_rect(), Some(Align::BOTTOM));
+                    let upd_area = egui::Rect::from_min_max(
+                        upd_area_top,
+                        upd_area_bottom.max(upd_area_top + Vec2::new(0.0, 1.0)),
+                    );
+                    ui.scroll_to_rect(upd_area.expand2(Vec2::new(0.0, 14.0)), Some(Align::BOTTOM));
                 }
                     });
                 ui.add_space(10.0);
@@ -2515,7 +2535,7 @@ impl App {
             self.install_prompt_dialog(ctx);
         }
         if self.support_intro_open {
-            if support_dialog(ctx) {
+            if support_dialog(ctx, self.at.model_name()) {
                 self.support_intro_open = false;
                 if self.settings.support_intro_seen != meta::APP_VERSION {
                     self.settings.support_intro_seen = meta::APP_VERSION.to_string();
